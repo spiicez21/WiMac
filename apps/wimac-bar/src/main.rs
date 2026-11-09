@@ -25,6 +25,8 @@ mod status;
 mod theme;
 #[cfg(windows)]
 mod uia;
+#[cfg(windows)]
+mod wifi;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -157,6 +159,7 @@ mod app {
         let ui_thread = unsafe { GetCurrentThreadId() };
         let sources = StatusSources::start(ui_thread);
         let radios = Rc::new(Radios::start(ui_thread));
+        let wifi = Rc::new(crate::wifi::Wifi::open(ui_thread));
         let gfx = Rc::new(Gfx::new()?);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
@@ -181,6 +184,7 @@ mod app {
         let startup_panel = match args.open_panel.as_deref() {
             Some("volume") => Some(PanelKind::Volume),
             Some("control") => Some(PanelKind::Control),
+            Some("wifi") => Some(PanelKind::Control),
             _ => None,
         };
         if let Some(kind) = startup_panel
@@ -256,6 +260,7 @@ mod app {
                                 gfx: gfx.clone(),
                                 endpoint: sources.endpoint(),
                                 radios: radios.clone(),
+                                wifi: wifi.clone(),
                                 owner_thread: ui_thread,
                             },
                             kind,
@@ -264,7 +269,12 @@ mod app {
                             d.dpi,
                             mode,
                         ) {
-                            Ok(p) => panel = Some(p),
+                            Ok(p) => {
+                                if args.open_panel.as_deref() == Some("wifi") {
+                                    p.show_wifi();
+                                }
+                                panel = Some(p);
+                            }
                             Err(e) => eprintln!("wimac-bar: panel failed: {e}"),
                         }
                         continue;
