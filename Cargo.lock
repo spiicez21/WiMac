@@ -351,6 +351,7 @@ dependencies = [
  "tracing",
  "wimac-config",
  "wimac-core",
+ "wimac-platform",
  "windows",
 ]
 

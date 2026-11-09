@@ -71,3 +71,33 @@ fn bad_arguments_exit_with_usage_code() {
         .expect("spawn");
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn second_instance_exits_with_code_3() {
+    let dir = data_dir("single");
+    let mut first = Command::new(env!("CARGO_BIN_EXE_wimac"))
+        .args([
+            "--data-dir",
+            dir.to_str().expect("utf8"),
+            "--exit-after-secs",
+            "4",
+        ])
+        .spawn()
+        .expect("spawn first");
+    // Wait until the first instance has initialised (its log exists).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !dir.join("logs").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let second = Command::new(env!("CARGO_BIN_EXE_wimac"))
+        .args([
+            "--data-dir",
+            dir.to_str().expect("utf8"),
+            "--exit-after-secs",
+            "1",
+        ])
+        .output()
+        .expect("spawn second");
+    assert_eq!(second.status.code(), Some(3), "{second:?}");
+    assert!(first.wait().expect("wait").success());
+}

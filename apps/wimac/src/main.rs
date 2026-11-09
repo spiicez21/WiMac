@@ -18,6 +18,9 @@ use wimac_core::paths::Paths;
 #[cfg(windows)]
 mod win;
 
+/// Exit code when another core already runs for the same data directory.
+const EXIT_ALREADY_RUNNING: u8 = 3;
+
 /// Command-line options.
 #[derive(Debug, Default)]
 struct Args {
@@ -60,6 +63,20 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => {
             eprintln!("wimac: cannot resolve data directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Before touching config or logs, make sure we are the only core for this data dir.
+    #[cfg(windows)]
+    let _instance = match wimac_platform::win::acquire_instance(&paths.instance_name()) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            eprintln!("wimac: already running for {}", paths.root.display());
+            return ExitCode::from(EXIT_ALREADY_RUNNING);
+        }
+        Err(e) => {
+            eprintln!("wimac: single-instance check failed: {e}");
             return ExitCode::FAILURE;
         }
     };
