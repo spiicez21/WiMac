@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf *)",
+      "Bash(format *)",
+      "Bash(diskpart *)",
+      "Bash(reg delete *)",
+      "Bash(reg add *)",
+      "Bash(reg import *)",
+      "Bash(bcdedit *)",
+      "Bash(shutdown *)"
+    ]
+  }
+}
