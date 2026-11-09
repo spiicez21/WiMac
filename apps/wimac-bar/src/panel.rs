@@ -122,7 +122,7 @@ impl PanelKind {
     pub fn size(self) -> (f32, f32) {
         match self {
             Self::Volume => (272.0, 52.0),
-            Self::Control => (300.0, PAD + TILE_H + 8.0 + ROW_H + FOOTER_H),
+            Self::Control => (340.0, PAD + TILE_H + 8.0 + ROW_H + FOOTER_H),
         }
     }
 
@@ -549,16 +549,18 @@ impl PanelData {
                 if glyph == GLYPH_WIFI
                     && let Some(m) = l.wifi_more
                 {
-                    // Split tile: hairline divider, then a chevron to the Wi-Fi page.
+                    // Split tile: soft hairline divider, then a chevron to the Wi-Fi page.
+                    fg2.SetOpacity(0.35);
                     dc.FillRectangle(
                         &D2D_RECT_F {
                             left: m.0,
-                            top: m.1 + 10.0,
+                            top: m.1 + 14.0,
                             right: m.0 + 1.0 / s,
-                            bottom: m.3 - 10.0,
+                            bottom: m.3 - 14.0,
                         },
                         &fg2,
                     );
+                    fg2.SetOpacity(1.0);
                     let (cl, cw, ch) = icon(GLYPH_CHEVRON)?;
                     draw(&cl, (m.0 + m.2) / 2.0 - cw / 2.0, mid - ch / 2.0, &fg);
                 }
