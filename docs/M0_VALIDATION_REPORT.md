@@ -72,3 +72,33 @@ Each step is a separate branch and PR into `main`, with small conventional commi
 2. **GitHub remote:** none is configured. CI only runs once a remote exists. Should a private repo be created with `gh`?
 3. **WinUI 3 comparison spike:** needs the Windows App SDK installed. Is that approved?
 4. **clang-format:** install it (through the LLVM or VS "C++ Clang tools" component) only if C++ is introduced later.
+
+## 6. Measurement results (step 4)
+
+**Hardware:** Windows 11 Home 10.0.26200.9711, x64, 20 logical CPUs, one 2560×1600 display at 125%.
+
+**Method (from TEST_PLAN):**
+- Release builds, warm launches.
+- Startup is time to first composed frame (PoC) or first `Activate` (WinUI), measured over 6 runs.
+- Idle CPU is the change in `TotalProcessorTime` over 300 s, sampled 20 s after launch.
+- Memory comes from `Get-Process` at the end of the idle window.
+- Both apps show the same content: a "WiMac" label plus an HH:mm clock, with an acrylic backdrop and no title bar.
+
+| Metric | Win32 + DComp + D2D (Rust, `apps/poc-render`) | WinUI 3 1.8 (C#, self-contained, `spikes/winui3-hello`) |
+|---|---|---|
+| Startup to first frame (6 runs) | 83–102 ms | 316–483 ms |
+| Idle CPU over 5 min (% of one core) | 0.010% (31 ms CPU in 300 s) | 0.156% (469 ms CPU in 300 s) |
+| Working set | 46.7 MB | 45.5 MB (peak 137.4 MB at startup; the PoC peak was 46.7 MB) |
+| Private bytes | 31.6 MB | 72.5 MB |
+| Threads / handles | 26 / 1112 | 55 / 1896 |
+| Distributable size | 191 KB exe (inbox OS DLLs only) | 215 MB folder (.NET + Windows App SDK self-contained) |
+| Accessibility | Manual UIA provider (about 80 lines). A UIA client sees `Name="WiMac bar, 15:19"` with type Pane | Built in |
+
+**Notes:**
+- Most of the PoC's memory and threads come from the D3D11 hardware device and the GPU driver, not from WiMac code.
+- One shared device per process keeps that cost fixed no matter how many bars there are.
+- Using a WARP or DComp-only path could reduce it further. That is a candidate M2 experiment.
+- The C# figure includes the .NET runtime. A C++/WinRT WinUI app would be lighter, but it would still carry the XAML framework.
+- **Not verified:** multi-monitor and mixed-DPI behaviour (only one display is available). The rebuild-on-change code path exists but has not been exercised with a real second display.
+- **Not verified:** device-lost recovery is out of PoC scope and is needed in M2.
+- **Visual check:** whether the backdrop looks right has not been checked by a person yet. `DwmSetWindowAttribute` succeeded.

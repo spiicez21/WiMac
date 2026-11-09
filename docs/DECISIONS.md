@@ -26,8 +26,46 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Reason:** Runtime footprint and background resource use are central product constraints. A future exception requires a measured justification.
 
 ## ADR-004: Rendering technology remains proof-of-concept driven
-**Status:** Proposed
+**Status:** Superseded by ADR-007 (2026-11-09)
 
 **Decision:** Compare DirectComposition, Direct2D, and WinUI 3 with a small prototype before selecting the primary rendering approach.
 
 **Reason:** The best choice depends on component requirements, accessibility, animation, DPI behavior, and maintenance cost.
+
+## ADR-005: Pinned stable Rust toolchain and MSVC target
+**Status:** Accepted (2026-11-09)
+
+**Decision:** Pin the toolchain with `rust-toolchain.toml` (stable 1.98.1, `x86_64-pc-windows-msvc`, rustfmt and clippy). Use edition 2024. CI runs fmt, clippy `-D warnings` and tests on `windows-latest`. Workspace lints deny undocumented `unsafe` blocks.
+
+**Reason:** Reproducible builds locally and in CI. Toolchain upgrades become explicit, reviewable commits.
+
+## ADR-006: No C++ bridge until a concrete need exists
+**Status:** Accepted (2026-11-09)
+
+**Decision:** Do not create `native/win32-bridge` yet. Display enumeration, DPI, DirectComposition, Direct2D, DirectWrite, DWM and UI Automation all work from Rust through `windows-rs` 0.62.
+
+**Reason:** ADR-002 limits C++ to cases with a clear technical need. M0 found none. A C++ toolchain is available (MSVC 14.44, SDK 26100), but clang-format is not installed yet.
+
+**Revisit when:** An API is missing from or impractical in `windows-rs`, or an existing C++ library offers a clear advantage.
+
+## ADR-007: Win32 + DirectComposition + Direct2D for always-on surfaces
+**Status:** Accepted (2026-11-09)
+
+**Decision:**
+- **Bar, dock and launcher:** Win32 windows (`WS_EX_NOREDIRECTIONBITMAP`), DirectComposition visuals and Direct2D/DirectWrite content, written in Rust. Translucency uses the DWM system backdrop.
+- **Accessibility:** WiMac implements UI Automation providers itself.
+- **Settings app:** the technology is decided separately before M5. WinUI 3 remains the leading candidate.
+
+**Reason:** Measured in `docs/M0_VALIDATION_REPORT.md` §6:
+- Startup to first frame is about 3–4× faster than a WinUI 3 window with the same content.
+- Idle CPU is effectively zero.
+- Idle CPU is about 15× lower (0.010% vs 0.156% of one core), private bytes are less than half (31.6 MB vs 72.5 MB), and the peak working set is much lower (47 MB vs 137 MB).
+- There is no runtime to deploy (191 KB exe versus 215 MB).
+- A minimal UIA provider worked with about 80 lines of code, so the accessibility cost is real but manageable.
+
+**Costs:**
+- Controls, layout and UIA trees are built by hand.
+- Device-lost handling must be written by WiMac.
+- Multi-monitor and mixed-DPI behaviour is still unverified on real hardware.
+
+**Revisit when:** UIA or text-input requirements (for example launcher search) grow beyond what hand-built controls can reasonably support.

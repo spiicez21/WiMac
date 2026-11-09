@@ -3,3 +3,5 @@
 *.exe
 *.pdb
 .claude/settings.local.json
+spikes/**/bin/
+spikes/**/obj/
