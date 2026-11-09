@@ -23,12 +23,12 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** core can run for a long session without UI modules and recover from invalid config.
 
 ## M2 - Top bar vertical slice
-- [ ] Native top-level window.
-- [ ] Display topology awareness.
-- [ ] Per-monitor DPI handling.
-- [ ] Clock/date component.
-- [ ] Keyboard and accessibility basics.
-- [ ] Theme and reduced-motion settings.
+- [x] Native top-level window.
+- [x] Display topology awareness.
+- [~] Per-monitor DPI handling. (Verified at 125% on one display. Mixed DPI needs a second monitor.)
+- [x] Clock/date component.
+- [x] Keyboard and accessibility basics.
+- [x] Theme and reduced-motion settings.
 
 **Exit:** stable on one and two monitor setups, including mixed DPI.
 

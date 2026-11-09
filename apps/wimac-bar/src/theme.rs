@@ -51,7 +51,7 @@ pub fn resolve(pref: Theme, system_light: bool) -> Mode {
 pub fn palette(mode: Mode) -> Palette {
     match mode {
         Mode::Dark => Palette {
-            tint: rgba(0x1C1C1E, 0.70),
+            tint: rgba(0x1C1C1E, 0.60),
             hairline: rgba(0xFFFFFF, 0.08),
             primary: rgba(0xF5F5F7, 1.0),
             secondary: rgba(0xF5F5F7, 0.78),

@@ -276,12 +276,14 @@ fn on_accent(accent: D2D1_COLOR_F) -> D2D1_COLOR_F {
     }
 }
 
-fn colors(mode: Mode, accent: D2D1_COLOR_F) -> Colors {
+/// `glass`: the frosted backdrop is attached, so the card fill is translucent.
+fn colors(mode: Mode, accent: D2D1_COLOR_F, glass: bool) -> Colors {
+    let fill_alpha = if glass { 0.80 } else { 1.0 };
     let text_on_accent = on_accent(accent);
     match mode {
         // Windows 11 dark flyout tokens (opaque until the backdrop works).
         Mode::Dark => Colors {
-            fill: rgba(0x2C2C2C, 1.0),
+            fill: rgba(0x2C2C2C, fill_alpha),
             stroke: rgba(0xFFFFFF, 0.08),
             text: rgba(0xFFFFFF, 1.0),
             text_secondary: rgba(0xFFFFFF, 0.79),
@@ -292,7 +294,7 @@ fn colors(mode: Mode, accent: D2D1_COLOR_F) -> Colors {
             accent,
         },
         Mode::Light => Colors {
-            fill: rgba(0xF9F9F9, 1.0),
+            fill: rgba(0xF9F9F9, fill_alpha),
             stroke: rgba(0x000000, 0.06),
             text: rgba(0x000000, 0.90),
             text_secondary: rgba(0x000000, 0.61),
@@ -1815,6 +1817,8 @@ pub struct PanelDeps {
     pub audio: Rc<Audio>,
     /// App icon loader.
     pub icons: Rc<Icons>,
+    /// Frosted-glass compositor, if transparency effects are on.
+    pub backdrop: Option<Rc<crate::backdrop::Backdrop>>,
     /// UI thread for close requests.
     pub owner_thread: u32,
 }
@@ -1823,6 +1827,8 @@ pub struct PanelDeps {
 pub struct Panel {
     hwnd: HWND,
     _target: IDCompositionTarget,
+    /// Frosted-glass layer behind the content (None if transparency is off).
+    _backdrop: Option<windows::UI::Composition::Desktop::DesktopWindowTarget>,
     data: *mut PanelData,
     /// Which panel this is.
     pub kind: PanelKind,
@@ -1895,6 +1901,7 @@ impl Panel {
             PanelKind::Volume => "Volume",
             PanelKind::Control => "Control Center",
         })));
+        let backdrop_target = deps.backdrop.as_ref().and_then(|b| b.attach(hwnd).ok());
         let data = Box::into_raw(Box::new(PanelData {
             kind,
             gfx: deps.gfx,
@@ -1911,7 +1918,7 @@ impl Panel {
             icons: deps.icons,
             icon_cache: RefCell::new(std::collections::HashMap::new()),
             dpi,
-            colors: colors(mode, system_accent()),
+            colors: colors(mode, system_accent(), backdrop_target.is_some()),
             endpoint: deps.endpoint,
             radios: deps.radios,
             dragging: Cell::new(false),
@@ -1936,6 +1943,7 @@ impl Panel {
         Ok(Self {
             hwnd,
             _target: target,
+            _backdrop: backdrop_target,
             data,
             kind,
         })
