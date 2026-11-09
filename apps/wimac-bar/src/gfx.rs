@@ -31,6 +31,8 @@ pub struct Gfx {
     pub label: IDWriteTextFormat,
     /// Regular format for date and time.
     pub regular: IDWriteTextFormat,
+    /// Segoe Fluent Icons for status glyphs.
+    pub icons: IDWriteTextFormat,
     dwrite: IDWriteFactory,
     _d2d: ID2D1Device,
 }
@@ -65,6 +67,23 @@ impl Gfx {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             (d2d, dcomp, dwrite)
         };
+        let make_font = |family: windows_core::PCWSTR,
+                         weight: DWRITE_FONT_WEIGHT,
+                         size: f32|
+         -> Result<IDWriteTextFormat> {
+            // SAFETY: valid factory and static wide strings.
+            unsafe {
+                dwrite.CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )
+            }
+        };
         let make = |weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
             // SAFETY: valid factory and static wide strings.
             unsafe {
@@ -82,6 +101,7 @@ impl Gfx {
         Ok(Self {
             label: make(DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             regular: make(DWRITE_FONT_WEIGHT_NORMAL)?,
+            icons: make_font(w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             dcomp,
             dwrite,
             _d2d: d2d,

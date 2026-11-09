@@ -16,6 +16,8 @@ mod clock;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
+mod status;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod uia;
@@ -53,7 +55,10 @@ mod app {
 
     use crate::bar::{self, Bar, WM_APP_REBUILD, WM_APP_REDRAW};
     use crate::gfx::Gfx;
+    use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
 
     struct Args {
         data_dir: Option<PathBuf>,
@@ -89,7 +94,7 @@ mod app {
         windows_core::Error::new(windows_core::HRESULT(-1), e.to_string())
     }
 
-    fn build(gfx: &Gfx, config: &Config) -> Result<Vec<Bar>> {
+    fn build(gfx: &Gfx, config: &Config, sources: &StatusSources) -> Result<Vec<Bar>> {
         let displays = Win32DisplayProvider.displays().map_err(to_error)?;
         let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
         let palette = theme::palette(mode);
@@ -97,14 +102,15 @@ mod app {
         for d in &displays {
             bars.push(Bar::new(gfx, d, mode, palette)?);
         }
-        draw_all(gfx, &bars)?;
+        draw_all(gfx, &bars, sources)?;
         Ok(bars)
     }
 
-    fn draw_all(gfx: &Gfx, bars: &[Bar]) -> Result<()> {
+    fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
+        let status = sources.read();
         let (date, time) = clock::now_text();
         for b in bars {
-            b.draw(gfx, &date, &time)?;
+            b.draw(gfx, &date, &time, &status)?;
         }
         gfx.commit()
     }
@@ -118,8 +124,13 @@ mod app {
         // SAFETY: querying the current module handle has no preconditions.
         let hinst = unsafe { GetModuleHandleW(None)? };
         bar::register_class(hinst.into())?;
+        // SAFETY: first COM use on this (UI) thread; STA for the audio callback
+        // registration. Balanced implicitly at process exit.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        // SAFETY: no preconditions.
+        let sources = StatusSources::start(unsafe { GetCurrentThreadId() });
         let gfx = Gfx::new()?;
-        let mut bars = build(&gfx, &config)?;
+        let mut bars = build(&gfx, &config, &sources)?;
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
             bars.len(),
@@ -146,17 +157,17 @@ mod app {
                             let _ = KillTimer(None, clock_timer);
                             clock_timer = SetTimer(None, 0, clock::ms_to_next_minute(), None);
                         }
-                        draw_all(&gfx, &bars)?;
+                        draw_all(&gfx, &bars, &sources)?;
                         continue;
                     }
                     WM_TIMER if exit_timer != 0 && msg.wParam.0 == exit_timer => break,
-                    WM_APP_REDRAW => {
-                        draw_all(&gfx, &bars)?;
+                    WM_APP_REDRAW | WM_APP_STATUS => {
+                        draw_all(&gfx, &bars, &sources)?;
                         continue;
                     }
                     WM_APP_REBUILD => {
                         bars.clear();
-                        bars = build(&gfx, &config)?;
+                        bars = build(&gfx, &config, &sources)?;
                         continue;
                     }
                     _ => {}

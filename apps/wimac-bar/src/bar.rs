@@ -22,17 +22,20 @@ use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
-    ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT, WM_SETTINGCHANGE,
-    WM_TIMECHANGE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SetWindowLongPtrW, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::appbar;
 use crate::gfx::Gfx;
+use crate::status::{self, Status, WM_APP_STATUS};
 use crate::theme::{Mode, Palette};
 use crate::uia::BarProvider;
 
@@ -57,6 +60,9 @@ struct WindowData {
     height_px: i32,
     /// Strip currently reserved; `None` if registration failed.
     granted: std::cell::Cell<Option<wimac_platform::Rect>>,
+    /// Click zones in client pixels, `[left, right)`; updated on each draw.
+    status_zone: std::cell::Cell<(i32, i32)>,
+    clock_zone: std::cell::Cell<(i32, i32)>,
 }
 
 /// Register the bar window class once per process.
@@ -98,7 +104,8 @@ impl Bar {
         // SAFETY: class registered; all arguments valid; no create params.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                // NOACTIVATE: clicks open Windows flyouts without stealing focus.
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
                 CLASS_NAME,
                 w!("WiMac bar"),
                 WS_POPUP,
@@ -122,6 +129,8 @@ impl Bar {
             monitor: display.bounds,
             height_px: height_px as i32,
             granted: std::cell::Cell::new(None),
+            status_zone: std::cell::Cell::new((0, 0)),
+            clock_zone: std::cell::Cell::new((0, 0)),
         }));
         // SAFETY: `data` stays valid until `Drop` clears GWLP_USERDATA and frees it.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize) };
@@ -161,8 +170,22 @@ impl Bar {
     }
 
     /// Redraw the bar content. Caller must `Gfx::commit` afterwards.
-    pub fn draw(&self, gfx: &Gfx, date: &str, time: &str) -> Result<()> {
-        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = format!("WiMac bar, {date} {time}");
+    pub fn draw(&self, gfx: &Gfx, date: &str, time: &str, st: &Status) -> Result<()> {
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) =
+            format!("WiMac bar, {date} {time}, {}", status::describe(st));
+        // Right to left: battery, network, volume (nearest the date first).
+        let mut glyphs = Vec::new();
+        if let Some((pct, charging)) = st.battery {
+            glyphs.push(status::battery_glyph(pct, charging));
+        }
+        glyphs.push(status::network_glyph(st.network));
+        if let Some((level, muted)) = st.volume {
+            glyphs.push(status::volume_glyph(level, muted));
+        }
+        let icons = glyphs
+            .iter()
+            .map(|g| gfx.layout(&g.to_string(), &gfx.icons))
+            .collect::<Result<Vec<_>>>()?;
         let p = &self.palette;
         let scale = self.dpi as f32 / 96.0;
         let (w, h) = (self.width_px as f32 / scale, self.height_px as f32 / scale);
@@ -246,6 +269,28 @@ impl Bar {
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
             let _ = label_w;
+
+            // Status icons left of the date, 16 DIP slots, 10 DIP apart.
+            let date_x = time_x - 10.0 - date_w;
+            let mut x = date_x - 16.0;
+            let status_right = x + 16.0 + 4.0;
+            for (layout, iw, ih) in &icons {
+                x -= 16.0;
+                dc.DrawTextLayout(
+                    at(x + (16.0 - iw) / 2.0, ((h - ih) / 2.0).round()),
+                    layout,
+                    &primary,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                x -= 10.0;
+            }
+            let status_left = x + 10.0 - 4.0;
+            let to_px = |d: f32| (d * scale).round() as i32;
+            if let Some(data) = self.data.as_ref() {
+                data.status_zone
+                    .set((to_px(status_left), to_px(status_right)));
+                data.clock_zone.set((to_px(date_x - 4.0), to_px(w)));
+            }
             self.surface.EndDraw()?;
         }
         Ok(())
@@ -304,6 +349,18 @@ fn apply_dwm_style(hwnd: HWND, mode: Mode) {
     }
 }
 
+/// Open a Windows shell URI (Quick Settings, notification centre).
+fn open_uri(uri: PCWSTR) {
+    // SAFETY: static wide strings; no window owner needed.
+    let r = unsafe { ShellExecuteW(None, w!("open"), uri, None, None, SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        eprintln!(
+            "wimac-bar: could not open Windows flyout ({})",
+            r.0 as isize
+        );
+    }
+}
+
 /// Is `lparam` the `"ImmersiveColorSet"` setting name (theme change)?
 fn is_theme_change(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
@@ -333,6 +390,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         (WM_SETTINGCHANGE, Some(d)) if is_theme_change(lparam) => post(d, WM_APP_REBUILD),
         (WM_TIMECHANGE, Some(d)) => post(d, WM_APP_REDRAW),
+        // AC/battery changes are broadcast to every top-level window.
+        (WM_POWERBROADCAST, Some(d)) => post(d, WM_APP_STATUS),
+        (WM_LBUTTONUP, Some(d)) => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let inside = |(l, r): (i32, i32)| x >= l && x < r;
+            if inside(d.status_zone.get()) {
+                open_uri(w!("ms-actioncenter:controlcenter/&showFooter=true"));
+            } else if inside(d.clock_zone.get()) {
+                open_uri(w!("ms-actioncenter:"));
+            }
+            return LRESULT(0);
+        }
         // Another app bar or the taskbar moved (ABN_POSCHANGED = 1): re-place.
         // Only move if the allowed strip really changed: SETPOS itself notifies
         // every app bar (us included), so reacting unconditionally would loop.
