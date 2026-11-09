@@ -96,6 +96,8 @@ pub fn register_class(hinst: HINSTANCE) -> Result<()> {
 pub struct Bar {
     hwnd: HWND,
     _target: IDCompositionTarget,
+    /// Frosted-glass layer behind the content (None if transparency is off).
+    _backdrop: Option<windows::UI::Composition::Desktop::DesktopWindowTarget>,
     surface: IDCompositionSurface,
     width_px: u32,
     height_px: u32,
@@ -107,7 +109,13 @@ pub struct Bar {
 
 impl Bar {
     /// Create a bar across the top edge of `display`.
-    pub fn new(gfx: &Gfx, display: &DisplayInfo, mode: Mode, palette: Palette) -> Result<Self> {
+    pub fn new(
+        gfx: &Gfx,
+        display: &DisplayInfo,
+        mode: Mode,
+        palette: Palette,
+        backdrop: Option<&crate::backdrop::Backdrop>,
+    ) -> Result<Self> {
         let width_px = display.bounds.width().max(1);
         let height_px = display.to_physical(BAR_HEIGHT_DIP).max(1) as u32;
         // SAFETY: class registered; all arguments valid; no create params.
@@ -167,6 +175,7 @@ impl Bar {
         Ok(Self {
             hwnd,
             _target: target,
+            _backdrop: backdrop.and_then(|b| b.attach(hwnd).ok()),
             surface,
             width_px,
             height_px,

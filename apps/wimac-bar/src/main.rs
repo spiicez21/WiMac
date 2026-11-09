@@ -12,6 +12,8 @@ mod appbar;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
 mod bar;
 #[cfg(windows)]
 mod bluetooth;
@@ -125,13 +127,18 @@ mod app {
         windows_core::Error::new(windows_core::HRESULT(-1), e.to_string())
     }
 
-    fn build(gfx: &Gfx, config: &Config, sources: &StatusSources) -> Result<Vec<Bar>> {
+    fn build(
+        gfx: &Gfx,
+        config: &Config,
+        sources: &StatusSources,
+        backdrop: Option<&crate::backdrop::Backdrop>,
+    ) -> Result<Vec<Bar>> {
         let displays = Win32DisplayProvider.displays().map_err(to_error)?;
         let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
         let palette = theme::palette(mode);
         let mut bars = Vec::with_capacity(displays.len());
         for d in &displays {
-            bars.push(Bar::new(gfx, d, mode, palette)?);
+            bars.push(Bar::new(gfx, d, mode, palette, backdrop)?);
         }
         draw_all(gfx, &bars, sources)?;
         Ok(bars)
@@ -213,11 +220,13 @@ mod app {
         let audio = Rc::new(crate::audio::Audio::new()?);
         let icons = Rc::new(crate::icons::Icons::new()?);
         let gfx = Rc::new(Gfx::new()?);
+        // Frosted glass (None when Windows transparency effects are off).
+        let backdrop = crate::backdrop::Backdrop::new().map(Rc::new);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
         // first deactivates and closes it) toggles instead of reopening.
         let mut last_closed: Option<(PanelKind, Instant)> = None;
-        let mut bars = build(&gfx, &config, &sources)?;
+        let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
             bars.len(),
@@ -354,6 +363,7 @@ mod app {
                                 wifi: wifi.clone(),
                                 audio: audio.clone(),
                                 icons: icons.clone(),
+                                backdrop: backdrop.clone(),
                                 owner_thread: ui_thread,
                             },
                             kind,
@@ -387,7 +397,7 @@ mod app {
                     WM_APP_REBUILD => {
                         panel = None;
                         bars.clear();
-                        bars = build(&gfx, &config, &sources)?;
+                        bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
                         continue;
                     }
                     _ => {}

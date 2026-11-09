@@ -7,7 +7,7 @@ The goal is a calm, modern bar that feels native on Windows 11 and is clearly Wi
 | Element | Spec |
 |---|---|
 | Placement | Flush along the top edge of every monitor, full width. Height 30 DIP (scaled per monitor DPI) |
-| Material | Windows 11 Acrylic (`DWMSBT_TRANSIENTWINDOW`) with a tint layer: dark `#1C1C1E` at 70%, light `#F6F6F8` at 60%. No custom blur |
+| Material | Frosted glass: a system blurred-backdrop layer (`HostBackdropBrush`) under a tint, dark `#1C1C1E` at 60% and light `#F6F6F8` at 60%. Panels use 80% fills. Opaque when Windows transparency effects are off |
 | Edge | One hairline at the bottom: dark `#FFFFFF` at 8%, light `#000000` at 8% |
 | Text | Segoe UI Variable Text 12.5 DIP. Primary text is dark `#F5F5F7` / light `#1D1D1F`, and secondary text uses the primary colour at 78% opacity (dark) or 70% (light). A unit test checks WCAG contrast against a worst-case backdrop |
 | Left | WiMac mark (an original 4-square glyph, 12 DIP) then "WiMac" in semibold. This area becomes the app context area in M3 |
@@ -37,11 +37,8 @@ Panels stay compact, like Windows 11 flyouts, and use no more space than their c
 
 ## Known issues
 
-- **Acrylic not visible.** The bar renders as an opaque tint. Two attempts failed on 2026-11-09:
-  - A caption-style window with the frame removed through `WM_NCCALCSIZE`: DWM drew a grey inactive caption over our content.
-  - Forcing `WM_NCACTIVATE` to the active state: there was no visible change.
-
-  System backdrops appear to draw only their fallback colour on windows that are never activated. Next step, as its own slice: composite a Windows.UI.Composition backdrop brush (documented WinRT interop) behind the content. Until then the bar is an opaque tinted surface.
+- ~~Acrylic not visible~~ **Fixed 2026-11-09.** The DWM system backdrop only renders on active windows, so the bar and panels now use a Windows.UI.Composition `HostBackdropBrush` layer behind the DirectComposition content (`apps/wimac-bar/src/backdrop.rs`). Verified by sampling pixels: with the glass off, the bar is a uniform #2D2D2E; with it on, the colour varies with the wallpaper behind it. When Windows "Transparency effects" is off, the bar and panels stay opaque.
+- Overlapping the desktop: fixed by slice 2 (app bar registration).
 
 ## Done
 
