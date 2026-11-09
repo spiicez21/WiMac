@@ -126,6 +126,21 @@ mod app {
     pub fn run() -> Result<()> {
         let start = Instant::now();
         let args = parse_args();
+        // One bar per data directory: a second copy would stack another bar.
+        let paths = args
+            .data_dir
+            .clone()
+            .map(Paths::at)
+            .map(Ok)
+            .unwrap_or_else(Paths::user_default)
+            .map_err(to_error)?;
+        let Some(_instance) =
+            wimac_platform::win::acquire_instance(&format!("{}.Bar", paths.instance_name()))
+                .map_err(to_error)?
+        else {
+            eprintln!("wimac-bar: already running");
+            return Ok(());
+        };
         let config = read_config(args.data_dir.clone());
         enable_per_monitor_dpi_awareness();
         // SAFETY: querying the current module handle has no preconditions.

@@ -16,6 +16,14 @@ The goal is a calm, modern bar that feels native on Windows 11 and is clearly Wi
 | Motion | No idle animation. Later animations respect `SPI_GETCLIENTAREAANIMATION` or the config value |
 | Wakeups | Once per minute, aligned to the minute, plus OS events. No polling |
 
+## Panel layout rules
+
+Panels stay compact, like Windows 11 flyouts, and use no more space than their content needs:
+- 12 DIP padding, 32 DIP square icon buttons, and rows 40 to 52 DIP tall.
+- No header if the panel has a single purpose (for example Volume, which is one row of about 272×52 DIP).
+- Headers only where a panel has several sections.
+- Width just fits the content, 272 to 320 DIP.
+
 ## Slices
 
 | # | Branch | Scope |
