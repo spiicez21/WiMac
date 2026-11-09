@@ -78,3 +78,17 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Reason:** Tray icons are registered with whichever process owns `Shell_TrayWnd` (Explorer's taskbar). Hosting them means replacing or impersonating the shell tray, which ADR-001 and the product guardrails exclude from the MVP. Opening the native flyouts gives users the full set of Windows controls without duplicating privileged settings (PRODUCT_SPEC §4 "Not in MVP").
 
 **Revisit when:** A shell-integration proposal (M6) with recovery testing exists.
+
+## ADR-009: WiMac Control Center instead of moving the Windows taskbar or Quick Settings
+**Status:** Accepted (2026-11-09)
+
+**Decision:** We do not move the Windows taskbar, tray or Quick Settings to the top of the screen. WiMac provides its own compact Control Center under the bar instead:
+- Wi-Fi and Bluetooth toggles through `Windows.Devices.Radios`.
+- The connected network name through `NetworkInformation`.
+- Volume through Core Audio.
+- Battery level.
+- A link to Windows Settings.
+
+**Reason:** Windows 11 has no supported way to put the taskbar at the top. The known registry workaround is unsupported, is partly broken on current builds, and changes taskbar settings, which CLAUDE.md forbids. Windows also always positions Quick Settings relative to the taskbar.
+
+**Revisit when:** Windows offers a supported taskbar position setting.

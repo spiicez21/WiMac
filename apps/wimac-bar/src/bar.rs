@@ -407,27 +407,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 .iter()
                 .find(|(_, l, r)| x >= *l && x < *r)
                 .copied();
+            let open = |kind: PanelKind, l: i32, r: i32| {
+                // Anchor: centre of the icon, bottom of the bar, in screen px.
+                let mut wr = RECT::default();
+                // SAFETY: valid window and out-pointer.
+                let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                let ax = (wr.left + (l + r) / 2) as u16 as isize;
+                let ay = wr.bottom as u16 as isize;
+                // SAFETY: posting to our own UI thread.
+                let _ = unsafe {
+                    PostThreadMessageW(
+                        d.owner_thread,
+                        WM_APP_OPEN_PANEL,
+                        WPARAM(kind as usize),
+                        LPARAM(ax | (ay << 16)),
+                    )
+                };
+            };
             match hit {
-                Some((Zone::Volume, l, r)) => {
-                    // Anchor: centre of the icon, bottom of the bar, in screen px.
-                    let mut wr = RECT::default();
-                    // SAFETY: valid window and out-pointer.
-                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
-                    let ax = (wr.left + (l + r) / 2) as u16 as isize;
-                    let ay = wr.bottom as u16 as isize;
-                    // SAFETY: posting to our own UI thread.
-                    let _ = unsafe {
-                        PostThreadMessageW(
-                            d.owner_thread,
-                            WM_APP_OPEN_PANEL,
-                            WPARAM(PanelKind::Volume as usize),
-                            LPARAM(ax | (ay << 16)),
-                        )
-                    };
-                }
-                // Until WiMac panels exist for these, open the matching Windows page.
-                Some((Zone::Network, ..)) => open_uri(w!("ms-availablenetworks:")),
-                Some((Zone::Battery, ..)) => open_uri(w!("ms-settings:batterysaver")),
+                Some((Zone::Volume, l, r)) => open(PanelKind::Volume, l, r),
+                Some((Zone::Network | Zone::Battery, l, r)) => open(PanelKind::Control, l, r),
                 Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
                 None => {}
             }

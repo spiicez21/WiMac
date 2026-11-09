@@ -294,7 +294,8 @@ fn is_wifi_route() -> bool {
     unsafe { GetIfEntry2(&mut row) }.is_ok() && row.Type == IF_TYPE_IEEE80211
 }
 
-fn read_battery() -> Option<(u8, bool)> {
+/// Battery percent and charging flag, or `None` without a system battery.
+pub fn read_battery() -> Option<(u8, bool)> {
     let mut s = SYSTEM_POWER_STATUS::default();
     // SAFETY: valid out-pointer.
     unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
