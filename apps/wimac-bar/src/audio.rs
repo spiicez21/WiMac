@@ -31,6 +31,8 @@ pub struct AppVolume {
     pub volume: f32,
     /// Mute state of the first session.
     pub muted: bool,
+    /// Executable path, for the icon (`None` for System sounds).
+    pub path: Option<String>,
     controls: Vec<ISimpleAudioVolume>,
 }
 
@@ -171,18 +173,23 @@ impl Audio {
                 ) else {
                     continue;
                 };
-                let name = if ctl2.IsSystemSoundsSession() == S_OK {
-                    SYSTEM_SOUNDS.to_string()
+                let path = if ctl2.IsSystemSoundsSession() == S_OK {
+                    None
                 } else {
                     match ctl2.GetProcessId().ok().and_then(process_path) {
-                        Some(p) => file_description(&p).unwrap_or_else(|| app_name_from_path(&p)),
+                        Some(p) => Some(p),
                         None => continue,
                     }
+                };
+                let name = match &path {
+                    None => SYSTEM_SOUNDS.to_string(),
+                    Some(p) => file_description(p).unwrap_or_else(|| app_name_from_path(p)),
                 };
                 apps.push(AppVolume {
                     name,
                     volume: vol.GetMasterVolume().unwrap_or(1.0),
                     muted: vol.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+                    path,
                     controls: vec![vol],
                 });
             }
@@ -270,6 +277,7 @@ mod tests {
             name: name.into(),
             volume: 1.0,
             muted: false,
+            path: None,
             controls: Vec::new(),
         }
     }
