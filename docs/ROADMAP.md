@@ -13,12 +13,12 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** clean build, repeatable test setup, documented rendering choice.
 
 ## M1 - Core lifecycle
-- [ ] Core process starts and exits cleanly.
-- [ ] Structured logging.
-- [ ] Versioned TOML config.
-- [ ] Config validation and recovery backup.
-- [ ] Single-instance coordination.
-- [ ] Safe mode and restart mechanism.
+- [x] Core process starts and exits cleanly.
+- [x] Structured logging.
+- [x] Versioned TOML config.
+- [x] Config validation and recovery backup.
+- [x] Single-instance coordination.
+- [x] Safe mode and restart mechanism.
 
 **Exit:** core can run for a long session without UI modules and recover from invalid config.
 

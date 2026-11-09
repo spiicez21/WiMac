@@ -1,5 +1,6 @@
 //! WiMac core services shared by the core process and UI modules.
 
+pub mod crashguard;
 pub mod lifecycle;
 pub mod logging;
 pub mod paths;

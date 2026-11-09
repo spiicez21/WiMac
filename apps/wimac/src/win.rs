@@ -4,17 +4,18 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     SetConsoleCtrlHandler,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PostThreadMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE, WM_APP, WM_ENDSESSION,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, KillTimer, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
+    RegisterClassW, SetTimer, WINDOW_EX_STYLE, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, w};
 
@@ -36,6 +37,7 @@ fn encode(r: ShutdownReason) -> usize {
         ShutdownReason::SessionEnding => 2,
         ShutdownReason::TimeLimit => 3,
         ShutdownReason::StartupFailed => 4,
+        ShutdownReason::Restart => 5,
     }
 }
 
@@ -45,6 +47,7 @@ fn decode(v: usize) -> ShutdownReason {
         2 => ShutdownReason::SessionEnding,
         3 => ShutdownReason::TimeLimit,
         4 => ShutdownReason::StartupFailed,
+        5 => ShutdownReason::Restart,
         _ => ShutdownReason::UserRequest,
     }
 }
@@ -62,15 +65,22 @@ pub fn shutdown_complete() {
     SHUTDOWN_DONE.store(true, Ordering::Release);
 }
 
-/// Owns the hidden window and optional time-limit timer.
+/// Owns the hidden window and optional time-limit timer, and waits on the
+/// quit/restart control events.
 pub struct EventLoop {
     hwnd: HWND,
     timer: usize,
+    controls: [HANDLE; 2],
 }
 
 impl EventLoop {
-    /// Create the hidden window and install the console handler.
-    pub fn new(exit_after_secs: Option<u32>) -> windows::core::Result<Self> {
+    /// Create the hidden window and install the console handler. `quit` and
+    /// `restart` are event handles that must outlive the loop.
+    pub fn new(
+        exit_after_secs: Option<u32>,
+        quit: HANDLE,
+        restart: HANDLE,
+    ) -> windows::core::Result<Self> {
         // SAFETY: no preconditions.
         CORE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
         // SAFETY: module handle of this exe; class struct fully initialised with
@@ -108,29 +118,45 @@ impl EventLoop {
             // SAFETY: thread timer without callback.
             .map(|s| unsafe { SetTimer(None, 0, s.saturating_mul(1000), None) })
             .unwrap_or(0);
-        Ok(Self { hwnd, timer })
+        Ok(Self {
+            hwnd,
+            timer,
+            controls: [quit, restart],
+        })
     }
 
     /// Block until shutdown is requested; returns the reason. Idle = no wakeups.
     pub fn run(&self) -> ShutdownReason {
         let mut msg = MSG::default();
         loop {
-            // SAFETY: standard message loop on the thread that owns the window.
-            let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if r.0 <= 0 {
-                return ShutdownReason::UserRequest; // WM_QUIT or error
+            // SAFETY: waiting on two valid event handles owned by the caller.
+            let r = unsafe {
+                MsgWaitForMultipleObjects(Some(&self.controls), false, INFINITE, QS_ALLINPUT)
+            };
+            if r == WAIT_OBJECT_0 {
+                return ShutdownReason::UserRequest;
             }
-            if msg.hwnd.is_invalid() {
-                match msg.message {
-                    WM_APP_STOP => return decode(msg.wParam.0),
-                    WM_TIMER if self.timer != 0 && msg.wParam.0 == self.timer => {
-                        return ShutdownReason::TimeLimit;
-                    }
-                    _ => {}
+            if r.0 == WAIT_OBJECT_0.0 + 1 {
+                return ShutdownReason::Restart;
+            }
+            // Messages are pending (or the wait failed): drain the queue.
+            // SAFETY: standard message pump on the thread that owns the window.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return ShutdownReason::UserRequest;
                 }
+                if msg.hwnd.is_invalid() {
+                    match msg.message {
+                        WM_APP_STOP => return decode(msg.wParam.0),
+                        WM_TIMER if self.timer != 0 && msg.wParam.0 == self.timer => {
+                            return ShutdownReason::TimeLimit;
+                        }
+                        _ => {}
+                    }
+                }
+                // SAFETY: dispatching a message retrieved above.
+                unsafe { DispatchMessageW(&msg) };
             }
-            // SAFETY: dispatching a message retrieved above.
-            unsafe { DispatchMessageW(&msg) };
         }
     }
 }
@@ -198,6 +224,7 @@ mod tests {
             ShutdownReason::SessionEnding,
             ShutdownReason::TimeLimit,
             ShutdownReason::StartupFailed,
+            ShutdownReason::Restart,
         ] {
             assert_eq!(decode(encode(r)), r);
         }
