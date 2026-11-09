@@ -20,6 +20,8 @@ mod clock;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
+mod icons;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod radios;
@@ -165,6 +167,7 @@ mod app {
         let radios = Rc::new(Radios::start(ui_thread));
         let wifi = Rc::new(crate::wifi::Wifi::open(ui_thread));
         let audio = Rc::new(crate::audio::Audio::new()?);
+        let icons = Rc::new(crate::icons::Icons::new()?);
         let gfx = Rc::new(Gfx::new()?);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
@@ -267,6 +270,7 @@ mod app {
                                 radios: radios.clone(),
                                 wifi: wifi.clone(),
                                 audio: audio.clone(),
+                                icons: icons.clone(),
                                 owner_thread: ui_thread,
                             },
                             kind,

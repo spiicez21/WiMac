@@ -15,8 +15,8 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
-    ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
+use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -48,6 +49,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::audio::{AppVolume, Audio};
 use crate::bluetooth;
 use crate::gfx::Gfx;
+use crate::icons::Icons;
 use crate::radios::{Radios, Which};
 use crate::status;
 use crate::theme::Mode;
@@ -85,7 +87,9 @@ const LABEL_H: f32 = 26.0;
 /// Mixer: slider row height.
 const SLIDER_H: f32 = 40.0;
 /// Mixer: width of the app-name column.
-const APP_NAME_W: f32 = 92.0;
+const APP_NAME_W: f32 = 112.0;
+/// Mixer: app icon size.
+const APP_ICON: f32 = 16.0;
 /// Mixer: most app rows shown.
 const MAX_APPS: usize = 6;
 
@@ -434,6 +438,9 @@ struct PanelData {
     audio: Rc<Audio>,
     mixer: RefCell<Mixer>,
     drag: Cell<Option<Slider>>,
+    icons: Rc<Icons>,
+    /// Icon bitmaps by executable path, loaded once per panel.
+    icon_cache: RefCell<std::collections::HashMap<String, Option<IWICBitmapSource>>>,
     dpi: u32,
     colors: Colors,
     endpoint: Option<IAudioEndpointVolume>,
@@ -1070,6 +1077,19 @@ impl PanelData {
         }
     }
 
+    /// Cached icon for an executable at this panel's DPI.
+    fn app_icon(&self, path: &str) -> Option<IWICBitmapSource> {
+        if let Some(hit) = self.icon_cache.borrow().get(path) {
+            return hit.clone();
+        }
+        let px = (APP_ICON * self.scale()).round() as u32;
+        let loaded = self.icons.load(path, px);
+        self.icon_cache
+            .borrow_mut()
+            .insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
     /// Reload device names, microphone and app sessions (on open).
     fn load_mixer(&self) {
         let a = &self.audio;
@@ -1262,18 +1282,42 @@ impl PanelData {
                         let (value, muted) = self.slider_value(*which);
                         match which {
                             Slider::App(i) => {
-                                let name = self
+                                let (name, path) = self
                                     .mixer
                                     .borrow()
                                     .apps
                                     .get(*i)
-                                    .map(|a| a.name.clone())
+                                    .map(|a| (a.name.clone(), a.path.clone()))
                                     .unwrap_or_default();
-                                clip(PAD, *top, PAD + APP_NAME_W, top + SLIDER_H);
+                                let icon_rect = D2D_RECT_F {
+                                    left: PAD,
+                                    top: ty - APP_ICON / 2.0,
+                                    right: PAD + APP_ICON,
+                                    bottom: ty + APP_ICON / 2.0,
+                                };
+                                let drawn = path.as_deref().and_then(|p| {
+                                    let src = self.app_icon(p)?;
+                                    let bmp = dc.CreateBitmapFromWicBitmap(&src, None).ok()?;
+                                    dc.DrawBitmap(
+                                        &bmp,
+                                        Some(&icon_rect),
+                                        if muted { 0.45 } else { 1.0 },
+                                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                        None,
+                                        None,
+                                    );
+                                    Some(())
+                                });
+                                if drawn.is_none() {
+                                    let (gl, gw, gh) = icon(status::volume_glyph(1.0, false))?;
+                                    draw(&gl, PAD + (APP_ICON - gw) / 2.0, ty - gh / 2.0, &sec_b);
+                                }
+                                let name_x = PAD + APP_ICON + 8.0;
+                                clip(name_x, *top, PAD + APP_NAME_W, top + SLIDER_H);
                                 let (nl, _, nh) = text(&name)?;
                                 draw(
                                     &nl,
-                                    PAD,
+                                    name_x,
                                     ty - nh / 2.0,
                                     if muted { &sec_b } else { &text_b },
                                 );
@@ -1415,6 +1459,8 @@ pub struct PanelDeps {
     pub wifi: Rc<Wifi>,
     /// Core Audio access for the mixer.
     pub audio: Rc<Audio>,
+    /// App icon loader.
+    pub icons: Rc<Icons>,
     /// UI thread for close requests.
     pub owner_thread: u32,
 }
@@ -1503,6 +1549,8 @@ impl Panel {
             audio: deps.audio,
             mixer: RefCell::new(Mixer::default()),
             drag: Cell::new(None),
+            icons: deps.icons,
+            icon_cache: RefCell::new(std::collections::HashMap::new()),
             dpi,
             colors: colors(mode, system_accent()),
             endpoint: deps.endpoint,
