@@ -11,6 +11,7 @@
 //! - `--quit` / `--restart`: ask the running core to quit or restart.
 //!   `--restart` with no running core simply starts one.
 //! - `--exit-after-secs <n>`: stop after n seconds (tests, diagnostics).
+//! - `--no-ui`: run headless, without the bar.
 //!
 //! Exit codes: 0 ok, 1 failure, 2 bad arguments, 3 already running, 4 not running.
 
@@ -24,6 +25,8 @@ use wimac_core::lifecycle::{Event, Lifecycle, ShutdownReason, State};
 use wimac_core::logging;
 use wimac_core::paths::Paths;
 
+#[cfg(windows)]
+mod bar_host;
 #[cfg(windows)]
 mod win;
 
@@ -45,6 +48,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     exit_after_secs: Option<u32>,
     safe_mode: bool,
+    /// Do not start UI modules (headless tests and diagnostics).
+    no_ui: bool,
     command: Option<Command>,
 }
 
@@ -82,6 +87,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 args.exit_after_secs = Some(v.parse().map_err(|_| format!("bad number: {v}"))?);
             }
             "--safe-mode" => args.safe_mode = true,
+            "--no-ui" => args.no_ui = true,
             "--quit" => set_command(&mut args, Command::Quit)?,
             "--restart" => set_command(&mut args, Command::Restart)?,
             other => return Err(format!("unknown argument: {other}")),
@@ -173,7 +179,7 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
         }
     };
 
-    let Some((log_guard, crash_guard)) = start_services(&args, &paths) else {
+    let Some((log_guard, crash_guard, safe_mode)) = start_services(&args, &paths) else {
         return ExitCode::FAILURE;
     };
 
@@ -182,8 +188,37 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
     {
         Ok(event_loop) => {
             transition(&mut lifecycle, Event::Started);
-            let reason = event_loop.run();
+            // Optional UI modules: none in safe mode.
+            let mut bar = if args.no_ui {
+                None
+            } else if safe_mode {
+                tracing::warn!("safe mode: bar not started");
+                None
+            } else {
+                bar_host::BarHost::new(&paths, args.data_dir.clone())
+            };
+            if let Some(b) = bar.as_mut() {
+                b.start();
+            }
+            let reason = loop {
+                match event_loop.wait(bar.as_ref().and_then(|b| b.handle())) {
+                    win::LoopEvent::Stop(r) => break r,
+                    win::LoopEvent::ChildExited => {
+                        if let Some(b) = bar.as_mut() {
+                            b.on_exit(&event_loop);
+                        }
+                    }
+                    win::LoopEvent::Timer(id) => {
+                        if let Some(b) = bar.as_mut() {
+                            b.on_timer(id, &event_loop);
+                        }
+                    }
+                }
+            };
             transition(&mut lifecycle, Event::Stop(reason));
+            if let Some(b) = bar.as_mut() {
+                b.stop(&event_loop);
+            }
             reason
         }
         Err(e) => {
@@ -243,7 +278,7 @@ fn platform_main(_args: Args, _paths: Paths) -> ExitCode {
 /// Load config, start logging, run the crash-loop check. `None` = fatal error
 /// (already reported on stderr).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn start_services(args: &Args, paths: &Paths) -> Option<(logging::LogGuard, CrashGuard)> {
+fn start_services(args: &Args, paths: &Paths) -> Option<(logging::LogGuard, CrashGuard, bool)> {
     // Config first (its level drives logging); report recovery once logging is up.
     let (config, status) = match wimac_config::load_or_recover(&paths.config_file()) {
         Ok(v) => v,
@@ -297,7 +332,7 @@ fn start_services(args: &Args, paths: &Paths) -> Option<(logging::LogGuard, Cras
             "safe mode enabled: optional modules and effects disabled"
         );
     }
-    Some((log, crash_guard))
+    Some((log, crash_guard, safe_mode))
 }
 
 fn transition(lifecycle: &mut Lifecycle, event: Event) {
