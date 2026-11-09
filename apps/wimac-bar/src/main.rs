@@ -71,6 +71,14 @@ mod app {
     use crate::gfx::Gfx;
     use crate::panel::{Panel, PanelDeps, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
     use crate::radios::Radios;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
+
+    /// Hotkey ids.
+    const HOTKEY_VOLUME: i32 = 1;
+    const HOTKEY_CONTROL: i32 = 2;
     use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
     use std::rc::Rc;
@@ -82,6 +90,8 @@ mod app {
         exit_after_secs: Option<u32>,
         /// Open a panel at startup (tests, screenshots): `volume`.
         open_panel: Option<String>,
+        /// Open the startup panel in keyboard mode (tests, screenshots).
+        focus: bool,
     }
 
     fn parse_args() -> Args {
@@ -91,6 +101,7 @@ mod app {
             data_dir: get("--data-dir").map(PathBuf::from),
             exit_after_secs: get("--exit-after-secs").and_then(|s| s.parse().ok()),
             open_panel: get("--open-panel").cloned(),
+            focus: v.iter().any(|a| a == "--focus"),
         }
     }
 
@@ -245,6 +256,21 @@ mod app {
             };
         }
 
+        // Global shortcuts: Win+Alt+V (Volume), Win+Alt+C (Control Center).
+        // A combination another app already owns is skipped, not fatal.
+        for (id, key, what) in [
+            (HOTKEY_VOLUME, 0x56u32, "Win+Alt+V"),
+            (HOTKEY_CONTROL, 0x43, "Win+Alt+C"),
+        ] {
+            // SAFETY: thread-level hotkey (no window); released when the process exits.
+            let registered =
+                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
+            if let Err(e) = registered {
+                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
+            }
+        }
+        let mut keyboard_open = args.focus;
+
         let mut msg = MSG::default();
         // SAFETY: standard Win32 message loop on the thread that owns the windows.
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -267,6 +293,30 @@ mod app {
                         radios.refresh();
                         if let Some(p) = &panel {
                             p.refresh();
+                        }
+                        continue;
+                    }
+                    WM_HOTKEY => {
+                        let kind = if msg.wParam.0 as i32 == HOTKEY_VOLUME {
+                            PanelKind::Volume
+                        } else {
+                            PanelKind::Control
+                        };
+                        if let Ok(ds) = Win32DisplayProvider.displays() {
+                            let d = &ds[0];
+                            let ax = (d.bounds.right - d.to_physical(160.0)) as u16 as isize;
+                            let ay =
+                                (d.bounds.top + d.to_physical(bar::BAR_HEIGHT_DIP)) as u16 as isize;
+                            keyboard_open = true;
+                            // SAFETY: posting to our own thread.
+                            let _ = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                    ui_thread,
+                                    WM_APP_OPEN_PANEL,
+                                    windows::Win32::Foundation::WPARAM(kind as usize),
+                                    windows::Win32::Foundation::LPARAM(ax | (ay << 16)),
+                                )
+                            };
                         }
                         continue;
                     }
@@ -313,6 +363,9 @@ mod app {
                             mode,
                         ) {
                             Ok(p) => {
+                                if std::mem::take(&mut keyboard_open) {
+                                    p.focus_first();
+                                }
                                 match args.open_panel.as_deref() {
                                     Some("wifi") => p.show_wifi(),
                                     Some("bluetooth") => p.show_bluetooth(),
