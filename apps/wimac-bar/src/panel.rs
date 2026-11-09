@@ -78,6 +78,8 @@ const FOOTER_H: f32 = 40.0;
 const GLYPH_WIFI: char = '\u{E701}';
 const GLYPH_BLUETOOTH: char = '\u{E702}';
 const GLYPH_SETTINGS: char = '\u{E713}';
+const GLYPH_HOTSPOT: char = '\u{E704}';
+const GLYPH_CAST: char = '\u{EC15}';
 const GLYPH_CHEVRON: char = '\u{E76C}';
 const GLYPH_MIC: char = '\u{E720}';
 const GLYPH_MIC_OFF: char = '\u{EC54}';
@@ -213,7 +215,7 @@ impl PanelKind {
         match self {
             // Initial size; the mixer re-fits itself to its content on open.
             Self::Volume => (340.0, 120.0),
-            Self::Control => (340.0, PAD + TILE_H + 8.0 + ROW_H + FOOTER_H),
+            Self::Control => (340.0, PAD + 2.0 * TILE_H + 8.0 + 8.0 + ROW_H + FOOTER_H),
         }
     }
 
@@ -372,6 +374,9 @@ struct Layout {
     bluetooth: Option<(f32, f32, f32, f32)>,
     /// Settings button (Control Center only).
     settings: Option<(f32, f32, f32, f32)>,
+    /// Second tile row: Mobile hotspot and Cast.
+    hotspot: Option<Rect>,
+    cast: Option<Rect>,
 }
 
 /// Pure: layout for a panel kind.
@@ -394,14 +399,17 @@ fn layout(kind: PanelKind) -> Layout {
                 bt_more: None,
                 bluetooth: None,
                 settings: None,
+                hotspot: None,
+                cast: None,
             }
         }
         PanelKind::Control => {
             let tile_w = (w - 2.0 * PAD - 8.0) / 2.0;
             let (top, bottom) = (PAD, PAD + TILE_H);
-            let row_y = bottom + 8.0 + ROW_H / 2.0;
+            let (top2, bottom2) = (bottom + 8.0, bottom + 8.0 + TILE_H);
+            let row_y = bottom2 + 8.0 + ROW_H / 2.0;
             let (mute, track) = row(row_y);
-            let footer_y = bottom + 8.0 + ROW_H + FOOTER_H / 2.0;
+            let footer_y = bottom2 + 8.0 + ROW_H + FOOTER_H / 2.0;
             Layout {
                 mute,
                 track,
@@ -410,6 +418,8 @@ fn layout(kind: PanelKind) -> Layout {
                 bt_more: Some((w - PAD - 32.0, top, w - PAD, bottom)),
                 bluetooth: Some((PAD + tile_w + 8.0, top, w - PAD, bottom)),
                 settings: Some((w - PAD - 28.0, footer_y - 14.0, w - PAD, footer_y + 14.0)),
+                hotspot: Some((PAD, top2, PAD + tile_w, bottom2)),
+                cast: Some((PAD + tile_w + 8.0, top2, w - PAD, bottom2)),
             }
         }
     }
@@ -629,6 +639,9 @@ impl PanelData {
                     radios.bluetooth,
                     None,
                 ),
+                (l.hotspot, GLYPH_HOTSPOT, "Hotspot", radios.hotspot, None),
+                // Cast is an action, never "on".
+                (l.cast, GLYPH_CAST, "Cast", Some(false), None),
             ];
             for (rect, glyph, name, state, detail) in tiles {
                 let Some(r) = rect else { continue };
@@ -650,6 +663,7 @@ impl PanelData {
                     &fg,
                 );
                 let sub = match state {
+                    _ if glyph == GLYPH_CAST => "Wireless display".to_string(),
                     None => "Unavailable".to_string(),
                     Some(false) => "Off".to_string(),
                     Some(true) => detail.unwrap_or_else(|| "On".to_string()),
@@ -663,17 +677,23 @@ impl PanelData {
                     &D2D_RECT_F {
                         left: r.0 + 40.0,
                         top: r.1,
-                        right: r.2 - 36.0,
+                        // Leave room for the chevron only on split tiles.
+                        right: r.2
+                            - if matches!(glyph, GLYPH_WIFI | GLYPH_BLUETOOTH) {
+                                36.0
+                            } else {
+                                8.0
+                            },
                         bottom: r.3,
                     },
                     Default::default(),
                 );
                 draw(&sl, r.0 + 40.0, mid + sh * 0.0 - 1.0, &fg2);
                 dc.PopAxisAlignedClip();
-                let more = if glyph == GLYPH_WIFI {
-                    l.wifi_more
-                } else {
-                    l.bt_more
+                let more = match glyph {
+                    GLYPH_WIFI => l.wifi_more,
+                    GLYPH_BLUETOOTH => l.bt_more,
+                    _ => None,
                 };
                 if let Some(m) = more {
                     // Split tile: soft hairline divider, then a chevron to the sub-page.
@@ -777,6 +797,14 @@ impl PanelData {
             WM_LBUTTONDOWN if l.bluetooth.is_some_and(|r| contains(r, x, y)) => {
                 self.radios.toggle(Which::Bluetooth);
                 Action::None
+            }
+            WM_LBUTTONDOWN if l.hotspot.is_some_and(|r| contains(r, x, y)) => {
+                self.radios.toggle(Which::Hotspot);
+                Action::None
+            }
+            WM_LBUTTONDOWN if l.cast.is_some_and(|r| contains(r, x, y)) => {
+                open_uri(w!("ms-settings-connectabledevices:devicediscovery"));
+                Action::Close
             }
             WM_LBUTTONDOWN if l.settings.is_some_and(|r| contains(r, x, y)) => {
                 open_uri(w!("ms-settings:"));
@@ -1784,9 +1812,15 @@ mod tests {
             );
         }
         assert!(wifi.2 <= bt.0, "tiles overlap");
-        assert!(l.mute.1 >= wifi.3, "volume row overlaps tiles");
+        let (hs, cast) = (l.hotspot.expect("hotspot"), l.cast.expect("cast"));
+        assert!(
+            hs.1 >= wifi.3 && cast.1 >= bt.3,
+            "second tile row overlaps first"
+        );
+        assert!(hs.2 <= cast.0, "second-row tiles overlap");
+        assert!(l.mute.1 >= hs.3, "volume row overlaps tiles");
         assert!(set.1 >= l.mute.3, "footer overlaps volume row");
-        assert!(h <= 160.0, "compact: {h}");
+        assert!(h <= 230.0, "compact: {h}");
     }
 
     #[test]

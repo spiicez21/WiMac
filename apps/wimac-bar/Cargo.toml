@@ -22,6 +22,7 @@ windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
     "Networking_Connectivity",
+    "Networking_NetworkOperators",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
