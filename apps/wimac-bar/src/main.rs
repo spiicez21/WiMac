@@ -159,21 +159,21 @@ mod app {
             .map(|s| unsafe { SetTimer(None, 0, s.saturating_mul(1000), None) })
             .unwrap_or(0);
 
-        if args.open_panel.as_deref() == Some("volume") {
-            if let Ok(ds) = Win32DisplayProvider.displays() {
-                let d = &ds[0];
-                let ax = (d.bounds.right - d.to_physical(180.0)) as u16 as isize;
-                let ay = (d.bounds.top + d.to_physical(bar::BAR_HEIGHT_DIP)) as u16 as isize;
-                // SAFETY: posting to our own thread.
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                        ui_thread,
-                        WM_APP_OPEN_PANEL,
-                        windows::Win32::Foundation::WPARAM(PanelKind::Volume as usize),
-                        windows::Win32::Foundation::LPARAM(ax | (ay << 16)),
-                    )
-                };
-            }
+        if args.open_panel.as_deref() == Some("volume")
+            && let Ok(ds) = Win32DisplayProvider.displays()
+        {
+            let d = &ds[0];
+            let ax = (d.bounds.right - d.to_physical(180.0)) as u16 as isize;
+            let ay = (d.bounds.top + d.to_physical(bar::BAR_HEIGHT_DIP)) as u16 as isize;
+            // SAFETY: posting to our own thread.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    ui_thread,
+                    WM_APP_OPEN_PANEL,
+                    windows::Win32::Foundation::WPARAM(PanelKind::Volume as usize),
+                    windows::Win32::Foundation::LPARAM(ax | (ay << 16)),
+                )
+            };
         }
 
         let mut msg = MSG::default();
