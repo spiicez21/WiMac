@@ -1,0 +1,18 @@
+[package]
+name = "wimac-core"
+description = "WiMac core services: paths, logging, lifecycle."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wimac-config = { path = "../wimac-config" }
+wimac-platform = { path = "../wimac-platform" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+
+[lints]
+workspace = true

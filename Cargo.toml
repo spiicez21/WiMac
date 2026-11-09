@@ -13,6 +13,9 @@ publish = false
 windows = "0.62"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-appender = "0.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
