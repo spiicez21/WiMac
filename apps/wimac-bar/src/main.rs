@@ -24,6 +24,8 @@ mod icons;
 #[cfg(windows)]
 mod panel;
 #[cfg(windows)]
+mod policy;
+#[cfg(windows)]
 mod radios;
 #[cfg(windows)]
 mod status;
@@ -190,7 +192,7 @@ mod app {
             .unwrap_or(0);
 
         let startup_panel = match args.open_panel.as_deref() {
-            Some("volume") => Some(PanelKind::Volume),
+            Some("volume" | "output") => Some(PanelKind::Volume),
             Some("control") => Some(PanelKind::Control),
             Some("wifi" | "bluetooth") => Some(PanelKind::Control),
             _ => None,
@@ -283,6 +285,7 @@ mod app {
                                 match args.open_panel.as_deref() {
                                     Some("wifi") => p.show_wifi(),
                                     Some("bluetooth") => p.show_bluetooth(),
+                                    Some("output") => p.show_output_devices(),
                                     _ => {}
                                 }
                                 panel = Some(p);
