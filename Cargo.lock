@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "poc-render"
+version = "0.0.1"
+dependencies = [
+ "wimac-platform",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
