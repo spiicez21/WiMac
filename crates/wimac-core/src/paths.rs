@@ -24,6 +24,18 @@ impl Paths {
         Ok(Self::at(local_app_data()?.join(APP_DIR)))
     }
 
+    /// Session-scoped single-instance name for this data directory.
+    ///
+    /// Uses a stable FNV-1a hash of the lower-cased root so different builds
+    /// agree and separate data directories (tests, portable) do not collide.
+    pub fn instance_name(&self) -> String {
+        let key = self.root.to_string_lossy().to_lowercase();
+        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        format!("Local\\WiMac.Core.{hash:016x}")
+    }
+
     /// `config.toml`.
     pub fn config_file(&self) -> PathBuf {
         self.root.join("config.toml")
@@ -56,6 +68,22 @@ mod tests {
         let p = Paths::at("X:/data/WiMac");
         assert_eq!(p.config_file(), PathBuf::from("X:/data/WiMac/config.toml"));
         assert_eq!(p.log_dir(), PathBuf::from("X:/data/WiMac/logs"));
+    }
+
+    #[test]
+    fn instance_name_is_stable_and_case_insensitive() {
+        let a = Paths::at("C:/Users/A/AppData/Local/WiMac").instance_name();
+        assert_eq!(
+            a,
+            Paths::at("c:/users/a/appdata/local/wimac").instance_name()
+        );
+        assert_ne!(a, Paths::at("D:/portable/WiMac").instance_name());
+        assert!(a.starts_with("Local\\WiMac.Core."));
+        // FNV-1a of "" is the offset basis; guards against accidental algorithm changes.
+        assert_eq!(
+            Paths::at("").instance_name(),
+            "Local\\WiMac.Core.cbf29ce484222325"
+        );
     }
 
     #[cfg(windows)]

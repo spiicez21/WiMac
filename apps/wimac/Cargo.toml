@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 wimac-config = { path = "../../crates/wimac-config" }
 wimac-core = { path = "../../crates/wimac-core" }
+wimac-platform = { path = "../../crates/wimac-platform" }
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
