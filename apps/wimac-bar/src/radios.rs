@@ -13,6 +13,9 @@ use std::thread::JoinHandle;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
 use windows::Networking::Connectivity::NetworkInformation;
+use windows::Networking::NetworkOperators::{
+    NetworkOperatorTetheringManager, TetheringCapability, TetheringOperationalState,
+};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
@@ -30,6 +33,8 @@ pub struct RadioSnapshot {
     pub bluetooth: Option<bool>,
     /// Name of the network providing internet access, if any.
     pub network_name: Option<String>,
+    /// Mobile hotspot on/off; `None` when there is no connection to share.
+    pub hotspot: Option<bool>,
     /// Paired Bluetooth devices (empty while Bluetooth is off).
     pub bluetooth_devices: Vec<BtDevice>,
 }
@@ -41,6 +46,8 @@ pub enum Which {
     Wifi,
     /// Bluetooth.
     Bluetooth,
+    /// Mobile hotspot (tethering).
+    Hotspot,
 }
 
 enum Command {
@@ -105,6 +112,37 @@ fn find(radios: &[Radio], kind: RadioKind) -> Option<&Radio> {
     radios.iter().find(|r| r.Kind().ok() == Some(kind))
 }
 
+/// Tethering manager for the current internet connection, if sharing is allowed.
+fn tethering() -> Option<NetworkOperatorTetheringManager> {
+    let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+    let cap =
+        NetworkOperatorTetheringManager::GetTetheringCapabilityFromConnectionProfile(&profile)
+            .ok()?;
+    if cap != TetheringCapability::Enabled {
+        return None;
+    }
+    NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
+}
+
+fn hotspot_state() -> Option<bool> {
+    let state = tethering()?.TetheringOperationalState().ok()?;
+    Some(state == TetheringOperationalState::On)
+}
+
+fn toggle_hotspot() {
+    let Some(m) = tethering() else { return };
+    let on = m.TetheringOperationalState().ok() == Some(TetheringOperationalState::On);
+    let result = if on {
+        m.StopTetheringAsync()
+    } else {
+        m.StartTetheringAsync()
+    }
+    .and_then(|op| op.join());
+    if let Err(e) = result {
+        eprintln!("wimac-bar: hotspot toggle failed: {e}");
+    }
+}
+
 fn read(radios: &[Radio], bt: Vec<BtDevice>) -> RadioSnapshot {
     let on = |k| {
         find(radios, k)
@@ -120,6 +158,7 @@ fn read(radios: &[Radio], bt: Vec<BtDevice>) -> RadioSnapshot {
         wifi: on(RadioKind::WiFi),
         bluetooth: on(RadioKind::Bluetooth),
         network_name,
+        hotspot: hotspot_state(),
         bluetooth_devices: bt,
     }
 }
@@ -165,10 +204,12 @@ fn worker(
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Command::Stop => break,
+            Command::Toggle(Which::Hotspot) => toggle_hotspot(),
             Command::Toggle(which) => {
                 let kind = match which {
                     Which::Wifi => RadioKind::WiFi,
                     Which::Bluetooth => RadioKind::Bluetooth,
+                    Which::Hotspot => continue,
                 };
                 if let Some(r) = find(&radios, kind) {
                     let next = if r.State().ok() == Some(RadioState::On) {
