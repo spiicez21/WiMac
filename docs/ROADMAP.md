@@ -3,12 +3,12 @@
 Milestones are capability-based. Do not move forward just because a calendar date has arrived.
 
 ## M0 - Repository and technical validation
-- [ ] Create Rust workspace and CI.
-- [ ] Confirm Windows SDK/toolchain setup.
-- [ ] Build a minimal native window proof of concept.
-- [ ] Test per-monitor DPI and multi-monitor enumeration.
-- [ ] Compare DirectComposition, Direct2D, and WinUI 3 for the first UI surface.
-- [ ] Record decisions in ADRs.
+- [x] Create Rust workspace and CI.
+- [x] Confirm Windows SDK/toolchain setup.
+- [x] Build a minimal native window proof of concept.
+- [~] Test per-monitor DPI and multi-monitor enumeration. (Single display at 125% verified. Multi-monitor and mixed-DPI need a second display.)
+- [x] Compare DirectComposition, Direct2D, and WinUI 3 for the first UI surface.
+- [x] Record decisions in ADRs (ADR-005 to ADR-007).
 
 **Exit:** clean build, repeatable test setup, documented rendering choice.
 
