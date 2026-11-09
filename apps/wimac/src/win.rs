@@ -1,0 +1,205 @@
+//! Windows event loop: a hidden top-level window for session-end messages and a
+//! console control handler, both funnelled into one thread message.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Console::{
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    SetConsoleCtrlHandler,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
+    PostThreadMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE, WM_APP, WM_ENDSESSION,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+};
+use windows::core::{BOOL, w};
+
+use wimac_core::lifecycle::ShutdownReason;
+
+/// Thread message requesting shutdown; `wParam` encodes the reason.
+const WM_APP_STOP: u32 = WM_APP + 1;
+
+/// Core thread id, so the console handler (which Windows runs on its own
+/// thread with no context argument) can post to the loop. Set once.
+static CORE_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Set when shutdown has finished, so a console-close handler can return.
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+fn encode(r: ShutdownReason) -> usize {
+    match r {
+        ShutdownReason::UserRequest => 0,
+        ShutdownReason::ConsoleClosed => 1,
+        ShutdownReason::SessionEnding => 2,
+        ShutdownReason::TimeLimit => 3,
+        ShutdownReason::StartupFailed => 4,
+    }
+}
+
+fn decode(v: usize) -> ShutdownReason {
+    match v {
+        1 => ShutdownReason::ConsoleClosed,
+        2 => ShutdownReason::SessionEnding,
+        3 => ShutdownReason::TimeLimit,
+        4 => ShutdownReason::StartupFailed,
+        _ => ShutdownReason::UserRequest,
+    }
+}
+
+fn request_stop(reason: ShutdownReason) {
+    let tid = CORE_THREAD.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: posting a plain message to the core thread; no pointers.
+        let _ = unsafe { PostThreadMessageW(tid, WM_APP_STOP, WPARAM(encode(reason)), LPARAM(0)) };
+    }
+}
+
+/// Mark shutdown finished (unblocks a pending console-close handler).
+pub fn shutdown_complete() {
+    SHUTDOWN_DONE.store(true, Ordering::Release);
+}
+
+/// Owns the hidden window and optional time-limit timer.
+pub struct EventLoop {
+    hwnd: HWND,
+    timer: usize,
+}
+
+impl EventLoop {
+    /// Create the hidden window and install the console handler.
+    pub fn new(exit_after_secs: Option<u32>) -> windows::core::Result<Self> {
+        // SAFETY: no preconditions.
+        CORE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        // SAFETY: module handle of this exe; class struct fully initialised with
+        // a static name; window is a hidden top-level (session-end messages are
+        // only sent to top-level windows, not message-only ones).
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: w!("WiMacCoreSession"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("WiMacCoreSession"),
+                w!("WiMac core"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )?
+        };
+        // SAFETY: registering a static fn; it only touches atomics and posts messages.
+        if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(console_handler), true) } {
+            tracing::debug!(%e, "no console control handler (no console attached?)");
+        }
+        let timer = exit_after_secs
+            // SAFETY: thread timer without callback.
+            .map(|s| unsafe { SetTimer(None, 0, s.saturating_mul(1000), None) })
+            .unwrap_or(0);
+        Ok(Self { hwnd, timer })
+    }
+
+    /// Block until shutdown is requested; returns the reason. Idle = no wakeups.
+    pub fn run(&self) -> ShutdownReason {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: standard message loop on the thread that owns the window.
+            let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if r.0 <= 0 {
+                return ShutdownReason::UserRequest; // WM_QUIT or error
+            }
+            if msg.hwnd.is_invalid() {
+                match msg.message {
+                    WM_APP_STOP => return decode(msg.wParam.0),
+                    WM_TIMER if self.timer != 0 && msg.wParam.0 == self.timer => {
+                        return ShutdownReason::TimeLimit;
+                    }
+                    _ => {}
+                }
+            }
+            // SAFETY: dispatching a message retrieved above.
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
+}
+
+impl Drop for EventLoop {
+    fn drop(&mut self) {
+        // SAFETY: we own the timer and window; handler removal is idempotent.
+        unsafe {
+            if self.timer != 0 {
+                let _ = KillTimer(None, self.timer);
+            }
+            let _ = DestroyWindow(self.hwnd);
+            let _ = SetConsoleCtrlHandler(Some(console_handler), false);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Never block sign-out: answer "OK to end".
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                tracing::info!("session ending");
+                request_stop(ShutdownReason::SessionEnding);
+            }
+            LRESULT(0)
+        }
+        // SAFETY: default processing.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Runs on a Windows-created thread. For close/logoff/shutdown the process is
+/// terminated when this returns, so wait (bounded) for a clean shutdown.
+unsafe extern "system" fn console_handler(ctrl: u32) -> BOOL {
+    let reason = match ctrl {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => ShutdownReason::UserRequest,
+        CTRL_CLOSE_EVENT => ShutdownReason::ConsoleClosed,
+        CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => ShutdownReason::SessionEnding,
+        _ => return false.into(),
+    };
+    request_stop(reason);
+    if matches!(
+        ctrl,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !SHUTDOWN_DONE.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    true.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reason_encoding_round_trips() {
+        for r in [
+            ShutdownReason::UserRequest,
+            ShutdownReason::ConsoleClosed,
+            ShutdownReason::SessionEnding,
+            ShutdownReason::TimeLimit,
+            ShutdownReason::StartupFailed,
+        ] {
+            assert_eq!(decode(encode(r)), r);
+        }
+    }
+}
