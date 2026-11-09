@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use wimac_platform::DisplayInfo;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
@@ -24,10 +24,10 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SetWindowLongPtrW, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    GetWindowRect, IDC_ARROW, LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SetWindowLongPtrW, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_GETOBJECT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
@@ -35,6 +35,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::appbar;
 use crate::gfx::Gfx;
+use crate::panel::{PanelKind, WM_APP_OPEN_PANEL};
 use crate::status::{self, Status, WM_APP_STATUS};
 use crate::theme::{Mode, Palette};
 use crate::uia::BarProvider;
@@ -51,6 +52,15 @@ pub const BAR_HEIGHT_DIP: f32 = 30.0;
 const PAD: f32 = 12.0;
 const CLASS_NAME: PCWSTR = w!("WiMacBar");
 
+/// Clickable areas of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Volume,
+    Network,
+    Battery,
+    Clock,
+}
+
 /// Per-window data reachable from the window procedure.
 struct WindowData {
     provider: IRawElementProviderSimple,
@@ -61,8 +71,7 @@ struct WindowData {
     /// Strip currently reserved; `None` if registration failed.
     granted: std::cell::Cell<Option<wimac_platform::Rect>>,
     /// Click zones in client pixels, `[left, right)`; updated on each draw.
-    status_zone: std::cell::Cell<(i32, i32)>,
-    clock_zone: std::cell::Cell<(i32, i32)>,
+    zones: std::cell::RefCell<Vec<(Zone, i32, i32)>>,
 }
 
 /// Register the bar window class once per process.
@@ -129,8 +138,7 @@ impl Bar {
             monitor: display.bounds,
             height_px: height_px as i32,
             granted: std::cell::Cell::new(None),
-            status_zone: std::cell::Cell::new((0, 0)),
-            clock_zone: std::cell::Cell::new((0, 0)),
+            zones: std::cell::RefCell::new(Vec::new()),
         }));
         // SAFETY: `data` stays valid until `Drop` clears GWLP_USERDATA and frees it.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize) };
@@ -176,15 +184,15 @@ impl Bar {
         // Right to left: battery, network, volume (nearest the date first).
         let mut glyphs = Vec::new();
         if let Some((pct, charging)) = st.battery {
-            glyphs.push(status::battery_glyph(pct, charging));
+            glyphs.push((Zone::Battery, status::battery_glyph(pct, charging)));
         }
-        glyphs.push(status::network_glyph(st.network));
+        glyphs.push((Zone::Network, status::network_glyph(st.network)));
         if let Some((level, muted)) = st.volume {
-            glyphs.push(status::volume_glyph(level, muted));
+            glyphs.push((Zone::Volume, status::volume_glyph(level, muted)));
         }
         let icons = glyphs
             .iter()
-            .map(|g| gfx.layout(&g.to_string(), &gfx.icons))
+            .map(|(z, g)| gfx.layout(&g.to_string(), &gfx.icons).map(|l| (*z, l)))
             .collect::<Result<Vec<_>>>()?;
         let p = &self.palette;
         let scale = self.dpi as f32 / 96.0;
@@ -272,9 +280,10 @@ impl Bar {
 
             // Status icons left of the date, 16 DIP slots, 10 DIP apart.
             let date_x = time_x - 10.0 - date_w;
-            let mut x = date_x - 16.0;
-            let status_right = x + 16.0 + 4.0;
-            for (layout, iw, ih) in &icons {
+            let to_px = |d: f32| (d * scale).round() as i32;
+            let mut zones = vec![(Zone::Clock, to_px(date_x - 4.0), to_px(w))];
+            let mut x = date_x - 10.0;
+            for (zone, (layout, iw, ih)) in &icons {
                 x -= 16.0;
                 dc.DrawTextLayout(
                     at(x + (16.0 - iw) / 2.0, ((h - ih) / 2.0).round()),
@@ -282,14 +291,12 @@ impl Bar {
                     &primary,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
+                // 5 DIP of slack on each side of the 16 DIP glyph slot.
+                zones.push((*zone, to_px(x - 5.0), to_px(x + 21.0)));
                 x -= 10.0;
             }
-            let status_left = x + 10.0 - 4.0;
-            let to_px = |d: f32| (d * scale).round() as i32;
             if let Some(data) = self.data.as_ref() {
-                data.status_zone
-                    .set((to_px(status_left), to_px(status_right)));
-                data.clock_zone.set((to_px(date_x - 4.0), to_px(w)));
+                *data.zones.borrow_mut() = zones;
             }
             self.surface.EndDraw()?;
         }
@@ -394,11 +401,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         (WM_POWERBROADCAST, Some(d)) => post(d, WM_APP_STATUS),
         (WM_LBUTTONUP, Some(d)) => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let inside = |(l, r): (i32, i32)| x >= l && x < r;
-            if inside(d.status_zone.get()) {
-                open_uri(w!("ms-actioncenter:controlcenter/&showFooter=true"));
-            } else if inside(d.clock_zone.get()) {
-                open_uri(w!("ms-actioncenter:"));
+            let hit = d
+                .zones
+                .borrow()
+                .iter()
+                .find(|(_, l, r)| x >= *l && x < *r)
+                .copied();
+            match hit {
+                Some((Zone::Volume, l, r)) => {
+                    // Anchor: centre of the icon, bottom of the bar, in screen px.
+                    let mut wr = RECT::default();
+                    // SAFETY: valid window and out-pointer.
+                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                    let ax = (wr.left + (l + r) / 2) as u16 as isize;
+                    let ay = wr.bottom as u16 as isize;
+                    // SAFETY: posting to our own UI thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            d.owner_thread,
+                            WM_APP_OPEN_PANEL,
+                            WPARAM(PanelKind::Volume as usize),
+                            LPARAM(ax | (ay << 16)),
+                        )
+                    };
+                }
+                // Until WiMac panels exist for these, open the matching Windows page.
+                Some((Zone::Network, ..)) => open_uri(w!("ms-availablenetworks:")),
+                Some((Zone::Battery, ..)) => open_uri(w!("ms-settings:batterysaver")),
+                Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
+                None => {}
             }
             return LRESULT(0);
         }

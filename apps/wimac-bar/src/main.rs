@@ -16,6 +16,8 @@ mod clock;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
+mod panel;
+#[cfg(windows)]
 mod status;
 #[cfg(windows)]
 mod theme;
@@ -55,14 +57,18 @@ mod app {
 
     use crate::bar::{self, Bar, WM_APP_REBUILD, WM_APP_REDRAW};
     use crate::gfx::Gfx;
+    use crate::panel::{Panel, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
     use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
+    use std::rc::Rc;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
     struct Args {
         data_dir: Option<PathBuf>,
         exit_after_secs: Option<u32>,
+        /// Open a panel at startup (tests, screenshots): `volume`.
+        open_panel: Option<String>,
     }
 
     fn parse_args() -> Args {
@@ -71,6 +77,7 @@ mod app {
         Args {
             data_dir: get("--data-dir").map(PathBuf::from),
             exit_after_secs: get("--exit-after-secs").and_then(|s| s.parse().ok()),
+            open_panel: get("--open-panel").cloned(),
         }
     }
 
@@ -124,12 +131,18 @@ mod app {
         // SAFETY: querying the current module handle has no preconditions.
         let hinst = unsafe { GetModuleHandleW(None)? };
         bar::register_class(hinst.into())?;
+        crate::panel::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
         // SAFETY: no preconditions.
-        let sources = StatusSources::start(unsafe { GetCurrentThreadId() });
-        let gfx = Gfx::new()?;
+        let ui_thread = unsafe { GetCurrentThreadId() };
+        let sources = StatusSources::start(ui_thread);
+        let gfx = Rc::new(Gfx::new()?);
+        let mut panel: Option<Panel> = None;
+        // When and which panel last closed, so a click on its own icon (which
+        // first deactivates and closes it) toggles instead of reopening.
+        let mut last_closed: Option<(PanelKind, Instant)> = None;
         let mut bars = build(&gfx, &config, &sources)?;
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
@@ -145,6 +158,23 @@ mod app {
             // SAFETY: as above.
             .map(|s| unsafe { SetTimer(None, 0, s.saturating_mul(1000), None) })
             .unwrap_or(0);
+
+        if args.open_panel.as_deref() == Some("volume")
+            && let Ok(ds) = Win32DisplayProvider.displays()
+        {
+            let d = &ds[0];
+            let ax = (d.bounds.right - d.to_physical(180.0)) as u16 as isize;
+            let ay = (d.bounds.top + d.to_physical(bar::BAR_HEIGHT_DIP)) as u16 as isize;
+            // SAFETY: posting to our own thread.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    ui_thread,
+                    WM_APP_OPEN_PANEL,
+                    windows::Win32::Foundation::WPARAM(PanelKind::Volume as usize),
+                    windows::Win32::Foundation::LPARAM(ax | (ay << 16)),
+                )
+            };
+        }
 
         let mut msg = MSG::default();
         // SAFETY: standard Win32 message loop on the thread that owns the windows.
@@ -163,9 +193,60 @@ mod app {
                     WM_TIMER if exit_timer != 0 && msg.wParam.0 == exit_timer => break,
                     WM_APP_REDRAW | WM_APP_STATUS => {
                         draw_all(&gfx, &bars, &sources)?;
+                        if let Some(p) = &panel {
+                            p.refresh();
+                        }
+                        continue;
+                    }
+                    WM_APP_OPEN_PANEL => {
+                        let Some(kind) = PanelKind::from_wparam(msg.wParam.0) else {
+                            continue;
+                        };
+                        let toggled_off = last_closed.is_some_and(|(k, t)| {
+                            k == kind && t.elapsed() < std::time::Duration::from_millis(300)
+                        });
+                        if panel.as_ref().is_some_and(|p| p.kind == kind) || toggled_off {
+                            panel = None;
+                            last_closed = None;
+                            continue;
+                        }
+                        let ax = (msg.lParam.0 & 0xFFFF) as i16 as i32;
+                        let ay = ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let displays = Win32DisplayProvider.displays().map_err(to_error)?;
+                        let Some(d) = displays
+                            .iter()
+                            .find(|d| ax >= d.bounds.left && ax < d.bounds.right)
+                        else {
+                            continue;
+                        };
+                        let mode = theme::resolve(
+                            config.appearance.theme,
+                            theme::system_uses_light_theme(),
+                        );
+                        panel = None;
+                        match Panel::open(
+                            gfx.clone(),
+                            kind,
+                            (ax, ay),
+                            (d.bounds.left, d.bounds.right),
+                            d.dpi,
+                            mode,
+                            sources.endpoint(),
+                            ui_thread,
+                        ) {
+                            Ok(p) => panel = Some(p),
+                            Err(e) => eprintln!("wimac-bar: panel failed: {e}"),
+                        }
+                        continue;
+                    }
+                    WM_APP_CLOSE_PANEL => {
+                        if let Some(p) = panel.take() {
+                            last_closed = Some((p.kind, Instant::now()));
+                        }
                         continue;
                     }
                     WM_APP_REBUILD => {
+                        panel = None;
                         bars.clear();
                         bars = build(&gfx, &config, &sources)?;
                         continue;
