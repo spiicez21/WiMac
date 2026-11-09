@@ -192,6 +192,11 @@ impl StatusSources {
         }
     }
 
+    /// The default output endpoint, for the volume panel.
+    pub fn endpoint(&self) -> Option<IAudioEndpointVolume> {
+        self.endpoint.clone()
+    }
+
     /// Read every item now.
     pub fn read(&self) -> Status {
         Status {
