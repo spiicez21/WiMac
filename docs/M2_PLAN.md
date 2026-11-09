@@ -1,0 +1,33 @@
+# M2 Plan: Top bar vertical slice
+
+## Visual spec (v1)
+
+The goal is a calm, modern bar that feels native on Windows 11 and is clearly WiMac's own design, not a copy of macOS.
+
+| Element | Spec |
+|---|---|
+| Placement | Flush along the top edge of every monitor, full width. Height 30 DIP (scaled per monitor DPI) |
+| Material | Windows 11 Acrylic (`DWMSBT_TRANSIENTWINDOW`) with a tint layer: dark `#1C1C1E` at 70%, light `#F6F6F8` at 60%. No custom blur |
+| Edge | One hairline at the bottom: dark `#FFFFFF` at 8%, light `#000000` at 8% |
+| Text | Segoe UI Variable Text 12.5 DIP. Primary text is dark `#F5F5F7` / light `#1D1D1F`, and secondary text uses the primary colour at 78% opacity (dark) or 70% (light). A unit test checks WCAG contrast against a worst-case backdrop |
+| Left | WiMac mark (an original 4-square glyph, 12 DIP) then "WiMac" in semibold. This area becomes the app context area in M3 |
+| Right | Date and time, `Mon 9 Nov   15:42`, using the user's locale and 24-hour setting |
+| Theme | Follows the Windows app theme (`AppsUseLightTheme`, read only) and switches live on `WM_SETTINGCHANGE "ImmersiveColorSet"`. A config value can override it |
+| Motion | No idle animation. Later animations respect `SPI_GETCLIENTAREAANIMATION` or the config value |
+| Wakeups | Once per minute, aligned to the minute, plus OS events. No polling |
+
+## Slices
+
+| # | Branch | Scope |
+|---|---|---|
+| 1 | `m2/bar-window` | `apps/wimac-bar`: per-monitor bars, the visual spec above, live theme switching, locale-aware date and time, DPI and topology rebuild. Removes `apps/poc-render` (its results are kept in the M0 report and its code in git history) |
+| 2 | `m2/appbar` | Reserve screen space with `SHAppBarMessage`, so maximized windows sit below the bar. The bar is unregistered on exit, and Windows also drops it if the process dies. Controlled by config `bar.reserve_space` (default on) |
+| 3 | `m2/a11y-keyboard` | UIA fragment tree (mark, clock) and keyboard focus with a visible focus ring. High-contrast fallback with solid system colours |
+| 4 | `m2/core-supervision` | Core launches the bar as a child process, restarts it after a crash with backoff, and skips it in safe mode |
+
+**Exit (from the ROADMAP):** stable on one-monitor and two-monitor setups, including mixed DPI. Two-monitor testing needs hardware we don't have; it stays open.
+
+## Known issues (after slice 1)
+
+- **Acrylic not visible.** In the screenshot taken on 2026-11-09 the bar renders as an opaque tint, and the wallpaper is not blurred through it. `DWMWA_SYSTEMBACKDROP_TYPE` returns success, but a `WS_POPUP` window with `WS_EX_NOREDIRECTIONBITMAP` doesn't seem to get the backdrop. Next experiment: give the window a (hidden) caption frame, use `DwmEnableBlurBehindWindow`, or composite the backdrop through Windows.UI.Composition's `HostBackdropBrush`. Until this is fixed, the bar is an opaque tinted surface.
+- **Overlaps the desktop.** Slice 2 (app bar registration) fixes this.

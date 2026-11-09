@@ -1,13 +1,14 @@
-//! One translucent bar window per display.
+//! One top bar window per display.
 
 use std::sync::{Arc, Mutex};
 
 use wimac_platform::DisplayInfo;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1DeviceContext};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
+};
 use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
-use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
@@ -21,24 +22,28 @@ use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SetWindowLongPtrW, ShowWindow, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
-    WM_KEYDOWN, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
+    ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT, WM_SETTINGCHANGE,
+    WM_TIMECHANGE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::gfx::Gfx;
+use crate::theme::{Mode, Palette};
 use crate::uia::BarProvider;
 
-/// Thread message asking the loop to rebuild bars after a topology/DPI change.
+/// Thread message: rebuild all bars (topology, DPI or theme changed).
 pub const WM_APP_REBUILD: u32 = WM_APP + 1;
+/// Thread message: redraw all bars (time zone or clock changed).
+pub const WM_APP_REDRAW: u32 = WM_APP + 2;
 /// Bar height in device-independent pixels.
-const BAR_HEIGHT_DIP: f32 = 28.0;
-const CLASS_NAME: PCWSTR = w!("WiMacPocBar");
+pub const BAR_HEIGHT_DIP: f32 = 30.0;
+/// Horizontal padding in DIPs.
+const PAD: f32 = 12.0;
+const CLASS_NAME: PCWSTR = w!("WiMacBar");
 
 /// Per-window data reachable from the window procedure.
 struct WindowData {
@@ -72,13 +77,14 @@ pub struct Bar {
     width_px: u32,
     height_px: u32,
     dpi: u32,
+    palette: Palette,
     name: Arc<Mutex<String>>,
     data: *mut WindowData,
 }
 
 impl Bar {
     /// Create a bar across the top edge of `display`.
-    pub fn new(gfx: &Gfx, display: &DisplayInfo) -> Result<Self> {
+    pub fn new(gfx: &Gfx, display: &DisplayInfo, mode: Mode, palette: Palette) -> Result<Self> {
         let width_px = display.bounds.width().max(1);
         let height_px = display.to_physical(BAR_HEIGHT_DIP).max(1) as u32;
         // SAFETY: class registered; all arguments valid; no create params.
@@ -86,7 +92,7 @@ impl Bar {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS_NAME,
-                w!("WiMac PoC bar"),
+                w!("WiMac bar"),
                 WS_POPUP,
                 display.bounds.left,
                 display.bounds.top,
@@ -98,7 +104,7 @@ impl Bar {
                 None,
             )?
         };
-        apply_dwm_style(hwnd);
+        apply_dwm_style(hwnd, mode);
 
         let name = Arc::new(Mutex::new(String::from("WiMac bar")));
         let data = Box::into_raw(Box::new(WindowData {
@@ -131,18 +137,23 @@ impl Bar {
             width_px,
             height_px,
             dpi: display.dpi,
+            palette,
             name,
             data,
         })
     }
 
     /// Redraw the bar content. Caller must `Gfx::commit` afterwards.
-    pub fn draw(&self, gfx: &Gfx, clock: &str) -> Result<()> {
-        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = format!("WiMac bar, {clock}");
+    pub fn draw(&self, gfx: &Gfx, date: &str, time: &str) -> Result<()> {
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = format!("WiMac bar, {date} {time}");
+        let p = &self.palette;
         let scale = self.dpi as f32 / 96.0;
         let (w, h) = (self.width_px as f32 / scale, self.height_px as f32 / scale);
-        let label: Vec<u16> = "WiMac".encode_utf16().collect();
-        let time: Vec<u16> = clock.encode_utf16().collect();
+        let (label, label_w, label_h) = gfx.layout("WiMac", &gfx.label)?;
+        let (time_l, time_w, time_h) = gfx.layout(time, &gfx.regular)?;
+        let (date_l, date_w, _) = gfx.layout(date, &gfx.regular)?;
+        let text_y = |th: f32| ((h - th) / 2.0).round();
+
         let mut offset = POINT::default();
         // SAFETY: BeginDraw/EndDraw are paired; the context is used only between them.
         unsafe {
@@ -152,43 +163,72 @@ impl Bar {
                 offset.x as f32 / scale,
                 offset.y as f32 / scale,
             ));
-            dc.Clear(Some(&D2D1_COLOR_F {
-                r: 0.06,
-                g: 0.06,
-                b: 0.08,
-                a: 0.45,
-            }));
-            let brush = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.92,
-                },
-                None,
-            )?;
-            let rect = D2D_RECT_F {
-                left: 14.0,
-                top: 0.0,
-                right: w - 14.0,
-                bottom: h,
+            dc.Clear(Some(&p.tint));
+            let brush = |c: &D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                dc.CreateSolidColorBrush(c, None)
             };
-            dc.DrawText(
+            let (primary, secondary, hairline) = (
+                brush(&p.primary)?,
+                brush(&p.secondary)?,
+                brush(&p.hairline)?,
+            );
+
+            // Bottom hairline: exactly one physical pixel.
+            let px = 1.0 / scale;
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: h - px,
+                    right: w,
+                    bottom: h,
+                },
+                &hairline,
+            );
+
+            // WiMac mark: original 2x2 grid of rounded squares, 12 DIP.
+            let (mx, my, cell, gap) = (PAD, ((h - 12.0) / 2.0).round(), 5.0, 2.0);
+            for (i, alpha) in [1.0f32, 0.55, 0.55, 1.0].into_iter().enumerate() {
+                let (cx, cy) = ((i % 2) as f32, (i / 2) as f32);
+                let left = mx + cx * (cell + gap);
+                let top = my + cy * (cell + gap);
+                primary.SetOpacity(alpha);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top,
+                            right: left + cell,
+                            bottom: top + cell,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &primary,
+                );
+            }
+            primary.SetOpacity(1.0);
+
+            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            dc.DrawTextLayout(
+                at(PAD + 20.0, text_y(label_h)),
                 &label,
-                &gfx.text_left,
-                &rect,
-                &brush,
+                &primary,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
-            dc.DrawText(
-                &time,
-                &gfx.text_right,
-                &rect,
-                &brush,
+            let time_x = w - PAD - time_w;
+            dc.DrawTextLayout(
+                at(time_x, text_y(time_h)),
+                &time_l,
+                &primary,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
+            dc.DrawTextLayout(
+                at(time_x - 10.0 - date_w, text_y(time_h)),
+                &date_l,
+                &secondary,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            let _ = label_w;
             self.surface.EndDraw()?;
         }
         Ok(())
@@ -209,9 +249,9 @@ impl Drop for Bar {
     }
 }
 
-fn apply_dwm_style(hwnd: HWND) {
+fn apply_dwm_style(hwnd: HWND, mode: Mode) {
     let backdrop = DWMSBT_TRANSIENTWINDOW;
-    let dark = BOOL(1);
+    let dark = BOOL::from(mode == Mode::Dark);
     let corner = DWMWCP_DONOTROUND;
     let margins = MARGINS {
         cxLeftWidth: -1,
@@ -241,36 +281,40 @@ fn apply_dwm_style(hwnd: HWND) {
             &backdrop as *const _ as _,
             size_of_val(&backdrop) as u32,
         ) {
-            eprintln!("poc-render: system backdrop unavailable: {e}");
+            eprintln!("wimac-bar: system backdrop unavailable: {e}");
         }
     }
+}
+
+/// Is `lparam` the `"ImmersiveColorSet"` setting name (theme change)?
+fn is_theme_change(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    // SAFETY: for WM_SETTINGCHANGE a non-null lParam is a NUL-terminated wide string.
+    let s = unsafe { PCWSTR(lparam.0 as *const u16).to_string() };
+    s.is_ok_and(|s| s == "ImmersiveColorSet")
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: USERDATA is either 0 or a live `WindowData` owned by the `Bar`.
     let data = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData).as_ref() };
+    let post = |d: &WindowData, m: u32| {
+        // SAFETY: posting to our own UI thread.
+        let _ = unsafe { PostThreadMessageW(d.owner_thread, m, WPARAM(0), LPARAM(0)) };
+    };
     match (msg, data) {
         (WM_GETOBJECT, Some(d)) if lparam.0 as i32 == UiaRootObjectId => {
             // SAFETY: handing UIA our provider for this window, as documented.
             return unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &d.provider) };
         }
+        // Rebuilding destroys windows, so defer it to the message loop.
         (WM_DISPLAYCHANGE | WM_DPICHANGED, Some(d)) => {
-            // Rebuilding destroys windows, so defer it to the message loop.
-            // SAFETY: posting to our own UI thread.
-            let _ =
-                unsafe { PostThreadMessageW(d.owner_thread, WM_APP_REBUILD, WPARAM(0), LPARAM(0)) };
+            post(d, WM_APP_REBUILD);
             return LRESULT(0);
         }
-        (WM_KEYDOWN, _) if wparam.0 == usize::from(VK_ESCAPE.0) => {
-            // SAFETY: no preconditions.
-            unsafe { PostQuitMessage(0) };
-            return LRESULT(0);
-        }
-        (WM_CLOSE, _) => {
-            // SAFETY: no preconditions.
-            unsafe { PostQuitMessage(0) };
-            return LRESULT(0);
-        }
+        (WM_SETTINGCHANGE, Some(d)) if is_theme_change(lparam) => post(d, WM_APP_REBUILD),
+        (WM_TIMECHANGE, Some(d)) => post(d, WM_APP_REDRAW),
         _ => {}
     }
     // SAFETY: default handling for everything else.

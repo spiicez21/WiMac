@@ -13,23 +13,25 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows_core::{Interface, Result, w};
 
-/// Graphics objects shared by every bar window.
-///
-/// Device-loss recovery is out of scope for the PoC.
+/// Bar font size in DIPs.
+pub const FONT_SIZE: f32 = 12.5;
+
+/// Graphics objects shared by every bar window. Device-loss recovery: TODO(M2).
 pub struct Gfx {
     /// Composition device (created from the D2D device so surfaces hand out
     /// `ID2D1DeviceContext`s).
     pub dcomp: IDCompositionDesktopDevice,
-    /// Left-aligned label text format.
-    pub text_left: IDWriteTextFormat,
-    /// Right-aligned clock text format.
-    pub text_right: IDWriteTextFormat,
+    /// Semibold format for the WiMac label.
+    pub label: IDWriteTextFormat,
+    /// Regular format for date and time.
+    pub regular: IDWriteTextFormat,
+    dwrite: IDWriteFactory,
     _d2d: ID2D1Device,
 }
 
@@ -63,31 +65,43 @@ impl Gfx {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             (d2d, dcomp, dwrite)
         };
-        let make = |trailing: bool| -> Result<IDWriteTextFormat> {
+        let make = |weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
             // SAFETY: valid factory and static wide strings.
             unsafe {
-                let f = dwrite.CreateTextFormat(
+                dwrite.CreateTextFormat(
                     w!("Segoe UI Variable Text"),
                     None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
-                    w!("en-us"),
-                )?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                if trailing {
-                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-                }
-                Ok(f)
+                    FONT_SIZE,
+                    w!(""),
+                )
             }
         };
         Ok(Self {
-            text_left: make(false)?,
-            text_right: make(true)?,
+            label: make(DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            regular: make(DWRITE_FONT_WEIGHT_NORMAL)?,
             dcomp,
+            dwrite,
             _d2d: d2d,
         })
+    }
+
+    /// Lay out a single line of text; returns the layout and its width and height in DIPs.
+    pub fn layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+    ) -> Result<(IDWriteTextLayout, f32, f32)> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: valid factory/format; `wide` outlives the call; metrics out-pointer valid.
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&wide, format, 4096.0, 256.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            Ok((layout, m.widthIncludingTrailingWhitespace, m.height))
+        }
     }
 
     /// Commit all pending composition changes atomically.

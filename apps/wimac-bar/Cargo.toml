@@ -1,6 +1,6 @@
 [package]
-name = "poc-render"
-description = "M0 throwaway rendering proof of concept (DirectComposition + Direct2D). Not product code."
+name = "wimac-bar"
+description = "WiMac top bar (one window per display)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wimac-platform = { path = "../../crates/wimac-platform" }
+wimac-config = { path = "../../crates/wimac-config" }
+wimac-core = { path = "../../crates/wimac-core" }
 windows-core = "0.62"
 windows-numerics = "0.3"
 windows = { workspace = true, features = [
@@ -22,10 +24,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",

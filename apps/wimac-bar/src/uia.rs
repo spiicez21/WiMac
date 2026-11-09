@@ -60,7 +60,7 @@ impl IRawElementProviderSimple_Impl for BarProvider_Impl {
                 },
             )
         } else if property == UIA_ClassNamePropertyId {
-            bstr_variant("WiMacPocBar".into())
+            bstr_variant("WiMacBar".into())
         } else {
             // VT_EMPTY tells UIA to fall back to the host provider's value.
             VARIANT::default()
