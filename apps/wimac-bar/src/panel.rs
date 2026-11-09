@@ -9,7 +9,7 @@
 //! A panel is activated so it can take keyboard input; it closes on Esc or when
 //! it loses activation (click elsewhere). One panel is open at a time.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
     ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -35,10 +37,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -47,6 +49,7 @@ use crate::gfx::Gfx;
 use crate::radios::{Radios, Which};
 use crate::status;
 use crate::theme::Mode;
+use crate::wifi::{self, Wifi, WifiList};
 
 /// Thread message: open a panel. `wParam` = [`PanelKind`] as usize,
 /// `lParam` = anchor point (screen px), x in the low 16 bits, y in the high 16.
@@ -71,6 +74,30 @@ const FOOTER_H: f32 = 40.0;
 const GLYPH_WIFI: char = '\u{E701}';
 const GLYPH_BLUETOOTH: char = '\u{E702}';
 const GLYPH_SETTINGS: char = '\u{E713}';
+const GLYPH_CHEVRON: char = '\u{E76C}';
+const GLYPH_BACK: char = '\u{E72B}';
+const GLYPH_LOCK: char = '\u{E72E}';
+/// Wi-Fi signal glyphs for 1..=4 bars.
+const GLYPH_WIFI_BARS: [char; 4] = ['\u{E872}', '\u{E873}', '\u{E874}', '\u{E701}'];
+
+/// Sub-page header height.
+const HEADER_H: f32 = 48.0;
+/// Network row height.
+const LIST_ROW_H: f32 = 40.0;
+/// Most rows shown at once (keeps the panel compact).
+const MAX_ROWS: usize = 7;
+
+/// Which page the Control Center shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Wifi,
+}
+
+/// Pure: Wi-Fi page height in DIPs for `rows` list entries (min 1 message row).
+fn wifi_page_height(rows: usize) -> f32 {
+    HEADER_H + LIST_ROW_H * rows.clamp(1, MAX_ROWS) as f32 + 4.0 + FOOTER_H
+}
 
 /// Which panel to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +253,9 @@ pub fn place(
     (x.clamp(mon_left + margin, max_x), anchor.1 + margin)
 }
 
+/// A rectangle in DIPs: `(left, top, right, bottom)`.
+type Rect = (f32, f32, f32, f32);
+
 /// Clickable regions in DIPs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
@@ -235,6 +265,8 @@ struct Layout {
     track: (f32, f32, f32),
     /// Wi-Fi and Bluetooth tiles (Control Center only).
     wifi: Option<(f32, f32, f32, f32)>,
+    /// Chevron part of the Wi-Fi tile that opens the Wi-Fi page.
+    wifi_more: Option<(f32, f32, f32, f32)>,
     bluetooth: Option<(f32, f32, f32, f32)>,
     /// Settings button (Control Center only).
     settings: Option<(f32, f32, f32, f32)>,
@@ -256,6 +288,7 @@ fn layout(kind: PanelKind) -> Layout {
                 mute,
                 track,
                 wifi: None,
+                wifi_more: None,
                 bluetooth: None,
                 settings: None,
             }
@@ -270,6 +303,7 @@ fn layout(kind: PanelKind) -> Layout {
                 mute,
                 track,
                 wifi: Some((PAD, top, PAD + tile_w, bottom)),
+                wifi_more: Some((PAD + tile_w - 32.0, top, PAD + tile_w, bottom)),
                 bluetooth: Some((PAD + tile_w + 8.0, top, w - PAD, bottom)),
                 settings: Some((w - PAD - 28.0, footer_y - 14.0, w - PAD, footer_y + 14.0)),
             }
@@ -293,7 +327,12 @@ enum Action {
 struct PanelData {
     kind: PanelKind,
     gfx: Rc<Gfx>,
-    surface: IDCompositionSurface,
+    hwnd: HWND,
+    visual: IDCompositionVisual2,
+    surface: RefCell<IDCompositionSurface>,
+    page: Cell<Page>,
+    wifi: Rc<Wifi>,
+    wifi_list: RefCell<WifiList>,
     dpi: u32,
     colors: Colors,
     endpoint: Option<IAudioEndpointVolume>,
@@ -343,6 +382,61 @@ impl PanelData {
     }
 
     fn draw(&self) -> Result<()> {
+        match self.page.get() {
+            Page::Main => self.draw_main(),
+            Page::Wifi => self.draw_wifi(),
+        }
+    }
+
+    /// Size in DIPs for the current page.
+    fn size(&self) -> (f32, f32) {
+        match self.page.get() {
+            Page::Main => self.kind.size(),
+            Page::Wifi => {
+                let rows = match &*self.wifi_list.borrow() {
+                    WifiList::Networks(n) => n.len(),
+                    _ => 1,
+                };
+                (self.kind.size().0, wifi_page_height(rows))
+            }
+        }
+    }
+
+    /// Switch page, resizing the window and its surface to fit.
+    fn show_page(&self, page: Page) {
+        self.page.set(page);
+        if page == Page::Wifi {
+            self.wifi.scan();
+            *self.wifi_list.borrow_mut() = self.wifi.list();
+        }
+        let s = self.scale();
+        let (w, h) = self.size();
+        let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
+        // SAFETY: our own window and composition objects; size is non-zero.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                pw,
+                ph,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(surface) = self.gfx.dcomp.CreateSurface(
+                pw as u32,
+                ph as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ) && self.visual.SetContent(&surface).is_ok()
+            {
+                *self.surface.borrow_mut() = surface;
+            }
+        }
+        let _ = self.draw();
+    }
+
+    fn draw_main(&self) -> Result<()> {
         let c = &self.colors;
         let g = &self.gfx;
         let s = self.scale();
@@ -361,7 +455,7 @@ impl PanelData {
         let mut offset = POINT::default();
         // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
         unsafe {
-            let dc: ID2D1DeviceContext = self.surface.BeginDraw(None, &mut offset)?;
+            let dc: ID2D1DeviceContext = self.surface.borrow().BeginDraw(None, &mut offset)?;
             dc.SetDpi(self.dpi as f32, self.dpi as f32);
             dc.SetTransform(&Matrix3x2::translation(
                 offset.x as f32 / s,
@@ -445,13 +539,29 @@ impl PanelData {
                     &D2D_RECT_F {
                         left: r.0 + 40.0,
                         top: r.1,
-                        right: r.2 - 8.0,
+                        right: r.2 - 36.0,
                         bottom: r.3,
                     },
                     Default::default(),
                 );
                 draw(&sl, r.0 + 40.0, mid + sh * 0.0 - 1.0, &fg2);
                 dc.PopAxisAlignedClip();
+                if glyph == GLYPH_WIFI
+                    && let Some(m) = l.wifi_more
+                {
+                    // Split tile: hairline divider, then a chevron to the Wi-Fi page.
+                    dc.FillRectangle(
+                        &D2D_RECT_F {
+                            left: m.0,
+                            top: m.1 + 10.0,
+                            right: m.0 + 1.0 / s,
+                            bottom: m.3 - 10.0,
+                        },
+                        &fg2,
+                    );
+                    let (cl, cw, ch) = icon(GLYPH_CHEVRON)?;
+                    draw(&cl, (m.0 + m.2) / 2.0 - cw / 2.0, mid - ch / 2.0, &fg);
+                }
             }
 
             // Volume row: [mute button] [slider] [percentage].
@@ -498,13 +608,16 @@ impl PanelData {
                     &text_b,
                 );
             }
-            self.surface.EndDraw()?;
+            self.surface.borrow().EndDraw()?;
         }
         self.gfx.commit()
     }
 
     /// Handle pointer input in DIPs.
     fn pointer(&self, msg: u32, x: f32, y: f32) -> Action {
+        if self.page.get() == Page::Wifi {
+            return self.pointer_wifi(msg, x, y);
+        }
         let l = layout(self.kind);
         let (tl, tr, ty) = l.track;
         match msg {
@@ -516,6 +629,10 @@ impl PanelData {
                 self.dragging.set(true);
                 self.set_volume(slider_value(x, tl, tr));
                 Action::Redraw
+            }
+            WM_LBUTTONDOWN if l.wifi_more.is_some_and(|r| contains(r, x, y)) => {
+                self.show_page(Page::Wifi);
+                Action::None
             }
             WM_LBUTTONDOWN if l.wifi.is_some_and(|r| contains(r, x, y)) => {
                 self.radios.toggle(Which::Wifi);
@@ -536,6 +653,234 @@ impl PanelData {
             WM_LBUTTONUP if self.dragging.get() => {
                 self.dragging.set(false);
                 Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Wi-Fi page list rows in DIPs.
+    fn wifi_rows(&self) -> Vec<(f32, f32, f32, f32)> {
+        let (w, _) = self.size();
+        let n = match &*self.wifi_list.borrow() {
+            WifiList::Networks(n) => n.len().clamp(1, MAX_ROWS),
+            _ => 1,
+        };
+        (0..n)
+            .map(|i| {
+                let top = HEADER_H + LIST_ROW_H * i as f32;
+                (4.0, top, w - 4.0, top + LIST_ROW_H)
+            })
+            .collect()
+    }
+
+    /// Header controls: back button and the on/off switch.
+    fn wifi_header(&self) -> (Rect, Rect) {
+        let (w, _) = self.size();
+        let y = HEADER_H / 2.0;
+        (
+            (PAD - 4.0, y - 16.0, PAD + 28.0, y + 16.0),
+            (w - PAD - 40.0, y - 10.0, w - PAD, y + 10.0),
+        )
+    }
+
+    fn draw_wifi(&self) -> Result<()> {
+        let c = &self.colors;
+        let g = &self.gfx;
+        let s = self.scale();
+        let (w, h) = self.size();
+        let list = self.wifi_list.borrow().clone();
+        let radios = self.radios.snapshot();
+        let wifi_on = radios.wifi == Some(true);
+        let (back, switch) = self.wifi_header();
+        let rows = self.wifi_rows();
+        let text = |t: &str| g.layout(t, &g.regular);
+        let icon = |ch: char| g.layout(&ch.to_string(), &g.icons);
+
+        let mut offset = POINT::default();
+        // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
+        unsafe {
+            let dc: ID2D1DeviceContext = self.surface.borrow().BeginDraw(None, &mut offset)?;
+            dc.SetDpi(self.dpi as f32, self.dpi as f32);
+            dc.SetTransform(&Matrix3x2::translation(
+                offset.x as f32 / s,
+                offset.y as f32 / s,
+            ));
+            dc.Clear(Some(&D2D1_COLOR_F::default()));
+            let b = |col: &D2D1_COLOR_F| dc.CreateSolidColorBrush(col, None);
+            let rr = |r: (f32, f32, f32, f32), rad: f32| D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.0,
+                    top: r.1,
+                    right: r.2,
+                    bottom: r.3,
+                },
+                radiusX: rad,
+                radiusY: rad,
+            };
+            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let draw = |layout: &IDWriteTextLayout, x: f32, y: f32, br: &ID2D1SolidColorBrush| {
+                dc.DrawTextLayout(at(x, y), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+            let (text_b, sec_b, stroke_b) = (b(&c.text)?, b(&c.text_secondary)?, b(&c.stroke)?);
+            let half = 0.5 / s;
+            dc.FillRoundedRectangle(&rr((0.0, 0.0, w, h), 8.0), &b(&c.fill)?);
+            dc.DrawRoundedRectangle(
+                &rr((half, half, w - half, h - half), 8.0),
+                &stroke_b,
+                1.0 / s,
+                None,
+            );
+
+            // Header: back, title, Fluent toggle switch.
+            let hy = HEADER_H / 2.0;
+            let (bl, bw, bh) = icon(GLYPH_BACK)?;
+            draw(
+                &bl,
+                (back.0 + back.2) / 2.0 - bw / 2.0,
+                hy - bh / 2.0,
+                &text_b,
+            );
+            let (tl, _, th) = g.layout("Wi-Fi", &g.label)?;
+            draw(&tl, back.2 + 8.0, hy - th / 2.0, &text_b);
+            let knob_x = if wifi_on {
+                switch.2 - 10.0
+            } else {
+                switch.0 + 10.0
+            };
+            if wifi_on {
+                dc.FillRoundedRectangle(&rr(switch, 10.0), &b(&c.accent)?);
+            } else {
+                dc.DrawRoundedRectangle(&rr(switch, 10.0), &sec_b, 1.0, None);
+            }
+            let knob = D2D1_ELLIPSE {
+                point: at(knob_x, hy),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let knob_b = if wifi_on {
+                b(&c.text_on_accent)?
+            } else {
+                sec_b.clone()
+            };
+            dc.FillEllipse(&knob, &knob_b);
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: HEADER_H - 1.0 / s,
+                    right: w,
+                    bottom: HEADER_H,
+                },
+                &stroke_b,
+            );
+
+            // Network list, or one message row.
+            let message = match (&list, wifi_on) {
+                (_, false) => Some("Wi-Fi is off"),
+                (WifiList::NoAdapter, _) => Some("No Wi-Fi adapter"),
+                (WifiList::LocationDenied, _) => Some("Allow location access to see networks"),
+                (WifiList::Networks(n), _) if n.is_empty() => Some("Searching for networks…"),
+                _ => None,
+            };
+            if let Some(m) = message {
+                let (ml, _, mh) = text(m)?;
+                draw(&ml, PAD, rows[0].1 + LIST_ROW_H / 2.0 - mh / 2.0, &sec_b);
+            } else if let WifiList::Networks(nets) = &list {
+                for (n, r) in nets.iter().zip(rows.iter()) {
+                    let mid = (r.1 + r.3) / 2.0;
+                    if n.connected {
+                        dc.FillRoundedRectangle(&rr(*r, 4.0), &b(&c.control_fill)?);
+                    }
+                    let (gl, gw, gh) = icon(GLYPH_WIFI_BARS[wifi::bars(n.signal) - 1])?;
+                    draw(&gl, PAD + (16.0 - gw) / 2.0, mid - gh / 2.0, &text_b);
+                    let mut x = PAD + 28.0;
+                    if n.secured {
+                        let (ll, _, lh) = icon(GLYPH_LOCK)?;
+                        draw(&ll, x, mid - lh / 2.0, &sec_b);
+                        x += 18.0;
+                    }
+                    dc.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: x,
+                            top: r.1,
+                            right: w - PAD - 72.0,
+                            bottom: r.3,
+                        },
+                        Default::default(),
+                    );
+                    let (nl, _, nh) = text(&n.ssid)?;
+                    draw(&nl, x, mid - nh / 2.0, &text_b);
+                    dc.PopAxisAlignedClip();
+                    if n.connected {
+                        let (cl, cw, ch) = text("Connected")?;
+                        draw(&cl, w - PAD - cw, mid - ch / 2.0, &sec_b);
+                    }
+                }
+            }
+
+            // Footer link.
+            let top = h - FOOTER_H;
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top,
+                    right: w,
+                    bottom: top + 1.0 / s,
+                },
+                &stroke_b,
+            );
+            let (fl, _, fh) = text("More Wi-Fi settings")?;
+            // Secondary text, not the accent: user accents can be too dim to read.
+            draw(&fl, PAD, top + FOOTER_H / 2.0 - fh / 2.0, &sec_b);
+            self.surface.borrow().EndDraw()?;
+        }
+        self.gfx.commit()
+    }
+
+    fn pointer_wifi(&self, msg: u32, x: f32, y: f32) -> Action {
+        if msg != WM_LBUTTONDOWN {
+            return Action::None;
+        }
+        let (_, h) = self.size();
+        let (back, switch) = self.wifi_header();
+        if contains(back, x, y) {
+            self.show_page(Page::Main);
+            return Action::None;
+        }
+        let switch_hit = (
+            switch.0 - 6.0,
+            switch.1 - 8.0,
+            switch.2 + 6.0,
+            switch.3 + 8.0,
+        );
+        if contains(switch_hit, x, y) {
+            self.radios.toggle(Which::Wifi);
+            return Action::None;
+        }
+        if y >= h - FOOTER_H {
+            open_uri(w!("ms-settings:network-wifi"));
+            return Action::Close;
+        }
+        let list = self.wifi_list.borrow().clone();
+        let row = self.wifi_rows().iter().position(|r| contains(*r, x, y));
+        match (list, row) {
+            (WifiList::LocationDenied, Some(0)) => {
+                open_uri(w!("ms-settings:privacy-location"));
+                Action::Close
+            }
+            (WifiList::Networks(nets), Some(i)) if i < nets.len() => {
+                let n = &nets[i];
+                if n.connected {
+                    self.wifi.disconnect();
+                    Action::None
+                } else if let Some(p) = &n.profile
+                    && self.wifi.connect(p)
+                {
+                    Action::None
+                } else {
+                    // New network: let Windows ask for the password.
+                    open_uri(w!("ms-availablenetworks:"));
+                    Action::Close
+                }
             }
             _ => Action::None,
         }
@@ -589,6 +934,8 @@ pub struct PanelDeps {
     pub endpoint: Option<IAudioEndpointVolume>,
     /// Radio worker.
     pub radios: Rc<Radios>,
+    /// Native Wi-Fi session.
+    pub wifi: Rc<Wifi>,
     /// UI thread for close requests.
     pub owner_thread: u32,
 }
@@ -652,7 +999,7 @@ impl Panel {
             );
         }
         // SAFETY: valid device/window; non-zero surface size.
-        let (target, surface) = unsafe {
+        let (target, visual, surface) = unsafe {
             let target = deps.gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
             let visual = deps.gfx.dcomp.CreateVisual()?;
             let surface = deps.gfx.dcomp.CreateSurface(
@@ -663,12 +1010,17 @@ impl Panel {
             )?;
             visual.SetContent(&surface)?;
             target.SetRoot(&visual)?;
-            (target, surface)
+            (target, visual, surface)
         };
         let data = Box::into_raw(Box::new(PanelData {
             kind,
             gfx: deps.gfx,
-            surface,
+            hwnd,
+            visual,
+            surface: RefCell::new(surface),
+            page: Cell::new(Page::Main),
+            wifi_list: RefCell::new(WifiList::Networks(Vec::new())),
+            wifi: deps.wifi,
             dpi,
             colors: colors(mode, system_accent()),
             endpoint: deps.endpoint,
@@ -692,10 +1044,28 @@ impl Panel {
         })
     }
 
+    /// Switch to the Wi-Fi page (tests and screenshots).
+    pub fn show_wifi(&self) {
+        // SAFETY: `data` is valid while the panel lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.show_page(Page::Wifi);
+        }
+    }
+
     /// Redraw after an external change (volume, radios, battery).
     pub fn refresh(&self) {
         // SAFETY: `data` is valid while the panel lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
+            if d.page.get() == Page::Wifi {
+                let list = d.wifi.list();
+                let changed = *d.wifi_list.borrow() != list;
+                *d.wifi_list.borrow_mut() = list;
+                if changed {
+                    // Row count may differ: resize to fit.
+                    d.show_page(Page::Wifi);
+                    return;
+                }
+            }
             let _ = d.draw();
         }
     }
@@ -823,6 +1193,20 @@ mod tests {
             1.0,
             "dark grey-blue -> white"
         );
+    }
+
+    #[test]
+    fn wifi_page_height_is_bounded() {
+        assert_eq!(wifi_page_height(0), wifi_page_height(1), "message row");
+        assert_eq!(wifi_page_height(50), wifi_page_height(MAX_ROWS), "capped");
+        assert!(wifi_page_height(MAX_ROWS) <= 380.0, "compact");
+    }
+
+    #[test]
+    fn wifi_chevron_is_inside_the_tile() {
+        let l = layout(PanelKind::Control);
+        let (t, m) = (l.wifi.expect("tile"), l.wifi_more.expect("chevron"));
+        assert!(m.0 > t.0 && m.2 == t.2 && m.1 == t.1 && m.3 == t.3);
     }
 
     #[test]
