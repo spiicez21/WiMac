@@ -8,6 +8,8 @@
 //! `--exit-after-secs <n>` for tests and measurement.
 
 #[cfg(windows)]
+mod appbar;
+#[cfg(windows)]
 mod bar;
 #[cfg(windows)]
 mod clock;

@@ -27,7 +27,14 @@ The goal is a calm, modern bar that feels native on Windows 11 and is clearly Wi
 
 **Exit (from the ROADMAP):** stable on one-monitor and two-monitor setups, including mixed DPI. Two-monitor testing needs hardware we don't have; it stays open.
 
-## Known issues (after slice 1)
+## Known issues
 
-- **Acrylic not visible.** In the screenshot taken on 2026-11-09 the bar renders as an opaque tint, and the wallpaper is not blurred through it. `DWMWA_SYSTEMBACKDROP_TYPE` returns success, but a `WS_POPUP` window with `WS_EX_NOREDIRECTIONBITMAP` doesn't seem to get the backdrop. Next experiment: give the window a (hidden) caption frame, use `DwmEnableBlurBehindWindow`, or composite the backdrop through Windows.UI.Composition's `HostBackdropBrush`. Until this is fixed, the bar is an opaque tinted surface.
-- **Overlaps the desktop.** Slice 2 (app bar registration) fixes this.
+- **Acrylic not visible.** The bar renders as an opaque tint. Two attempts failed on 2026-11-09:
+  - A caption-style window with the frame removed through `WM_NCCALCSIZE`: DWM drew a grey inactive caption over our content.
+  - Forcing `WM_NCACTIVATE` to the active state: there was no visible change.
+
+  System backdrops appear to draw only their fallback colour on windows that are never activated. Next step, as its own slice: composite a Windows.UI.Composition backdrop brush (documented WinRT interop) behind the content. Until then the bar is an opaque tinted surface.
+
+## Done
+
+- Slice 2 (app bar): the reservation was verified on 2026-11-09. While the bar runs, the work area starts at y = 30 DIP, and it goes back to 0 after exit. Re-placing on `ABN_POSCHANGED` only happens when the allowed strip actually changes. The first version re-registered on every notification, which made a feedback loop: about 40 ms of CPU per second while idle. After the fix, idle CPU over 10 s measured 0 ms.

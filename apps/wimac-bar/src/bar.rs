@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::appbar;
 use crate::gfx::Gfx;
 use crate::theme::{Mode, Palette};
 use crate::uia::BarProvider;
@@ -39,6 +40,8 @@ use crate::uia::BarProvider;
 pub const WM_APP_REBUILD: u32 = WM_APP + 1;
 /// Thread message: redraw all bars (time zone or clock changed).
 pub const WM_APP_REDRAW: u32 = WM_APP + 2;
+/// App bar notification message (ABN_POSCHANGED etc.).
+pub const WM_APP_APPBAR: u32 = WM_APP + 3;
 /// Bar height in device-independent pixels.
 pub const BAR_HEIGHT_DIP: f32 = 30.0;
 /// Horizontal padding in DIPs.
@@ -49,6 +52,11 @@ const CLASS_NAME: PCWSTR = w!("WiMacBar");
 struct WindowData {
     provider: IRawElementProviderSimple,
     owner_thread: u32,
+    /// Monitor bounds and bar height, for re-placing on app bar changes.
+    monitor: wimac_platform::Rect,
+    height_px: i32,
+    /// Strip currently reserved; `None` if registration failed.
+    granted: std::cell::Cell<Option<wimac_platform::Rect>>,
 }
 
 /// Register the bar window class once per process.
@@ -111,6 +119,9 @@ impl Bar {
             provider: BarProvider::create(hwnd, name.clone()),
             // SAFETY: no preconditions.
             owner_thread: unsafe { GetCurrentThreadId() },
+            monitor: display.bounds,
+            height_px: height_px as i32,
+            granted: std::cell::Cell::new(None),
         }));
         // SAFETY: `data` stays valid until `Drop` clears GWLP_USERDATA and frees it.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize) };
@@ -128,6 +139,12 @@ impl Bar {
             visual.SetContent(&surface)?;
             target.SetRoot(&visual)?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Reserve the strip so desktop icons and maximized windows sit below.
+            let granted = appbar::register(hwnd, display.bounds, height_px as i32, WM_APP_APPBAR);
+            if granted.is_none() {
+                eprintln!("wimac-bar: could not reserve screen space; bar will overlap");
+            }
+            (*data).granted.set(granted);
             (target, surface)
         };
         Ok(Self {
@@ -242,6 +259,7 @@ impl Drop for Bar {
         // box freed after the window is gone.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            appbar::unregister(self.hwnd);
             let _ = UiaReturnRawElementProvider(self.hwnd, WPARAM(0), LPARAM(0), None);
             let _ = DestroyWindow(self.hwnd);
             drop(Box::from_raw(self.data));
@@ -315,6 +333,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         (WM_SETTINGCHANGE, Some(d)) if is_theme_change(lparam) => post(d, WM_APP_REBUILD),
         (WM_TIMECHANGE, Some(d)) => post(d, WM_APP_REDRAW),
+        // Another app bar or the taskbar moved (ABN_POSCHANGED = 1): re-place.
+        // Only move if the allowed strip really changed: SETPOS itself notifies
+        // every app bar (us included), so reacting unconditionally would loop.
+        (WM_APP_APPBAR, Some(d)) if wparam.0 == 1 => {
+            if let Some(current) = d.granted.get() {
+                let wanted = appbar::query(hwnd, d.monitor, d.height_px);
+                if wanted != current {
+                    d.granted.set(Some(appbar::place(hwnd, wanted)));
+                }
+            }
+            return LRESULT(0);
+        }
         _ => {}
     }
     // SAFETY: default handling for everything else.
