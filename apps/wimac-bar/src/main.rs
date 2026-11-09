@@ -154,6 +154,37 @@ mod app {
             eprintln!("wimac-bar: already running");
             return Ok(());
         };
+        // Graceful quit requested by the core: a per-user named event, waited on
+        // by a helper thread that posts WM_QUIT to this UI thread.
+        let quit_event =
+            wimac_platform::win::NamedEvent::create(&format!("{}.Bar.quit", paths.instance_name()))
+                .map_err(to_error)?;
+        // SAFETY: no preconditions.
+        let main_thread = unsafe { GetCurrentThreadId() };
+        let raw = quit_event.raw().0 as isize;
+        std::thread::Builder::new()
+            .name("wimac-bar-quit".into())
+            .spawn(move || {
+                // SAFETY: the event handle stays open for the life of the
+                // process (`quit_event` lives until `run` returns, and the
+                // process exits right after).
+                unsafe {
+                    let h = windows::Win32::Foundation::HANDLE(raw as *mut _);
+                    if windows::Win32::System::Threading::WaitForSingleObject(
+                        h,
+                        windows::Win32::System::Threading::INFINITE,
+                    ) == windows::Win32::Foundation::WAIT_OBJECT_0
+                    {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            main_thread,
+                            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            })
+            .map_err(to_error)?;
         let config = read_config(args.data_dir.clone());
         enable_per_monitor_dpi_awareness();
         // SAFETY: querying the current module handle has no preconditions.

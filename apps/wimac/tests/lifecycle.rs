@@ -24,6 +24,7 @@ fn runs_and_exits_cleanly_with_time_limit() {
         .args([
             "--data-dir",
             dir.to_str().expect("utf8"),
+            "--no-ui",
             "--exit-after-secs",
             "1",
         ])
@@ -46,6 +47,7 @@ fn recovers_from_corrupt_config() {
         .args([
             "--data-dir",
             dir.to_str().expect("utf8"),
+            "--no-ui",
             "--exit-after-secs",
             "1",
         ])
@@ -79,6 +81,7 @@ fn second_instance_exits_with_code_3() {
         .args([
             "--data-dir",
             dir.to_str().expect("utf8"),
+            "--no-ui",
             "--exit-after-secs",
             "4",
         ])
@@ -93,6 +96,7 @@ fn second_instance_exits_with_code_3() {
         .args([
             "--data-dir",
             dir.to_str().expect("utf8"),
+            "--no-ui",
             "--exit-after-secs",
             "1",
         ])
@@ -134,7 +138,7 @@ fn quit_and_restart_commands_control_the_running_core() {
     let mut first = Command::new(env!("CARGO_BIN_EXE_wimac"))
         .arg("--data-dir")
         .arg(&dir)
-        .args(["--exit-after-secs", "20"])
+        .args(["--no-ui", "--exit-after-secs", "20"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -175,7 +179,7 @@ fn repeated_unclean_exits_force_safe_mode() {
     )
     .expect("w");
     fs::write(dir.join("core.running"), "x").expect("w");
-    let out = wimac(&dir, &["--exit-after-secs", "1"]);
+    let out = wimac(&dir, &["--no-ui", "--exit-after-secs", "1"]);
     assert!(out.status.success(), "{out:?}");
     let log = logs(&dir);
     assert!(

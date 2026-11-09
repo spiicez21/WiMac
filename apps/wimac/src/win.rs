@@ -125,32 +125,39 @@ impl EventLoop {
         })
     }
 
-    /// Block until shutdown is requested; returns the reason. Idle = no wakeups.
-    pub fn run(&self) -> ShutdownReason {
+    /// Block until something happens: a shutdown request, the supervised
+    /// child process exiting, or one of our thread timers. Idle = no wakeups.
+    pub fn wait(&self, child: Option<HANDLE>) -> LoopEvent {
+        let mut handles = self.controls.to_vec();
+        if let Some(c) = child {
+            handles.push(c);
+        }
         let mut msg = MSG::default();
         loop {
-            // SAFETY: waiting on two valid event handles owned by the caller.
-            let r = unsafe {
-                MsgWaitForMultipleObjects(Some(&self.controls), false, INFINITE, QS_ALLINPUT)
-            };
-            if r == WAIT_OBJECT_0 {
-                return ShutdownReason::UserRequest;
-            }
-            if r.0 == WAIT_OBJECT_0.0 + 1 {
-                return ShutdownReason::Restart;
+            // SAFETY: every handle is valid for the duration of the wait (the
+            // control events are owned by the caller; the child handle by the
+            // `Child` the caller keeps alive).
+            let r =
+                unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+            match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
+                0 => return LoopEvent::Stop(ShutdownReason::UserRequest),
+                1 => return LoopEvent::Stop(ShutdownReason::Restart),
+                2 if child.is_some() => return LoopEvent::ChildExited,
+                _ => {}
             }
             // Messages are pending (or the wait failed): drain the queue.
             // SAFETY: standard message pump on the thread that owns the window.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
-                    return ShutdownReason::UserRequest;
+                    return LoopEvent::Stop(ShutdownReason::UserRequest);
                 }
                 if msg.hwnd.is_invalid() {
                     match msg.message {
-                        WM_APP_STOP => return decode(msg.wParam.0),
+                        WM_APP_STOP => return LoopEvent::Stop(decode(msg.wParam.0)),
                         WM_TIMER if self.timer != 0 && msg.wParam.0 == self.timer => {
-                            return ShutdownReason::TimeLimit;
+                            return LoopEvent::Stop(ShutdownReason::TimeLimit);
                         }
+                        WM_TIMER => return LoopEvent::Timer(msg.wParam.0),
                         _ => {}
                     }
                 }
@@ -159,6 +166,29 @@ impl EventLoop {
             }
         }
     }
+
+    /// Start a thread timer; returns its id.
+    pub fn set_timer(&self, ms: u32) -> usize {
+        // SAFETY: thread timer without callback.
+        unsafe { SetTimer(None, 0, ms, None) }
+    }
+
+    /// Stop a thread timer started with [`EventLoop::set_timer`].
+    pub fn kill_timer(&self, id: usize) {
+        // SAFETY: killing our own thread timer.
+        let _ = unsafe { KillTimer(None, id) };
+    }
+}
+
+/// What woke the core's event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEvent {
+    /// Shut down for this reason.
+    Stop(ShutdownReason),
+    /// The supervised child process exited.
+    ChildExited,
+    /// A thread timer fired (id).
+    Timer(usize),
 }
 
 impl Drop for EventLoop {

@@ -4,3 +4,4 @@ pub mod crashguard;
 pub mod lifecycle;
 pub mod logging;
 pub mod paths;
+pub mod supervisor;
