@@ -27,6 +27,8 @@ pub enum State {
 pub enum ShutdownReason {
     /// The user asked WiMac to quit (tray, command, Ctrl+C).
     UserRequest,
+    /// The user asked WiMac to restart; a new core is launched after shutdown.
+    Restart,
     /// The console window was closed.
     ConsoleClosed,
     /// Windows is signing out, restarting or shutting down.

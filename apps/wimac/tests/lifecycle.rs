@@ -101,3 +101,90 @@ fn second_instance_exits_with_code_3() {
     assert_eq!(second.status.code(), Some(3), "{second:?}");
     assert!(first.wait().expect("wait").success());
 }
+
+fn wimac(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wimac"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(extra)
+        .output()
+        .expect("spawn")
+}
+
+fn wait_for_log(dir: &std::path::Path, needle: &str, count: usize) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if dir.join("logs").exists() && logs(dir).matches(needle).count() >= count {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn quit_and_restart_commands_control_the_running_core() {
+    let dir = data_dir("control");
+    assert_eq!(
+        wimac(&dir, &["--quit"]).status.code(),
+        Some(4),
+        "not running yet"
+    );
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_wimac"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["--exit-after-secs", "20"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn first");
+    assert!(wait_for_log(&dir, "state=Running", 1));
+
+    // Restart: the first core stops with reason Restart and a new one starts.
+    assert!(wimac(&dir, &["--restart"]).status.success());
+    assert!(first.wait().expect("wait").success());
+    assert!(logs(&dir).contains("Stopped(Restart)"));
+    assert!(
+        wait_for_log(&dir, "state=Running", 2),
+        "restarted core runs"
+    );
+
+    // Quit: the restarted core stops cleanly and leaves no running marker.
+    assert!(wimac(&dir, &["--quit"]).status.success());
+    assert!(wait_for_log(&dir, "Stopped(UserRequest)", 1));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while dir.join("core.running").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!dir.join("core.running").exists());
+}
+
+#[test]
+fn repeated_unclean_exits_force_safe_mode() {
+    let dir = data_dir("crashloop");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    // Two recent crashes on record, and the last run left its marker behind.
+    fs::write(
+        dir.join("crash-history"),
+        format!("{}\n{}\n", now - 20, now - 10),
+    )
+    .expect("w");
+    fs::write(dir.join("core.running"), "x").expect("w");
+    let out = wimac(&dir, &["--exit-after-secs", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let log = logs(&dir);
+    assert!(
+        log.contains("previous run did not shut down cleanly"),
+        "{log}"
+    );
+    assert!(log.contains("crash-loop guard"), "{log}");
+    assert!(
+        !dir.join("core.running").exists(),
+        "clean exit clears marker"
+    );
+}
