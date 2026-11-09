@@ -9,8 +9,9 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, EDataFlow, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eRender,
+    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    eCapture, eConsole, eRender,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -106,6 +107,17 @@ pub fn group(mut apps: Vec<AppVolume>) -> Vec<AppVolume> {
 
 const SYSTEM_SOUNDS: &str = "System sounds";
 
+/// An active audio device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    /// Endpoint id (for switching).
+    pub id: String,
+    /// Friendly name.
+    pub name: String,
+    /// Currently the default device.
+    pub is_default: bool,
+}
+
 /// Core Audio access for the volume panel. Create on the UI (STA) thread.
 pub struct Audio {
     enumerator: IMMDeviceEnumerator,
@@ -126,17 +138,39 @@ impl Audio {
 
     /// Friendly name of the default output (`true`) or input (`false`) device.
     pub fn device_name(&self, output: bool) -> Option<String> {
-        let dev = self.default_device(if output { eRender } else { eCapture })?;
-        // SAFETY: read-only property store; the PWSTR from PropVariantToStringAlloc
-        // is freed with CoTaskMemFree exactly once.
+        friendly_name(&self.default_device(if output { eRender } else { eCapture })?)
+    }
+
+    /// Active output (`true`) or input devices, default first, then by name.
+    pub fn devices(&self, output: bool) -> Vec<AudioDevice> {
+        let flow = if output { eRender } else { eCapture };
+        let default_id = self.default_device(flow).and_then(|d| device_id(&d));
+        let mut out = Vec::new();
+        // SAFETY: valid enumerator; each device is used only while alive.
         unsafe {
-            let store = dev.OpenPropertyStore(STGM_READ).ok()?;
-            let value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
-            let p: PWSTR = PropVariantToStringAlloc(&value).ok()?;
-            let s = p.to_string().ok();
-            CoTaskMemFree(Some(p.0 as *const _));
-            s
+            let Ok(list) = self
+                .enumerator
+                .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+            else {
+                return out;
+            };
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(dev) = list.Item(i) else { continue };
+                let Some(id) = device_id(&dev) else { continue };
+                let name = friendly_name(&dev).unwrap_or_else(|| "Audio device".into());
+                out.push(AudioDevice {
+                    is_default: Some(&id) == default_id.as_ref(),
+                    id,
+                    name,
+                });
+            }
         }
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out
     }
 
     /// Volume control of the default microphone, if any.
@@ -195,6 +229,31 @@ impl Audio {
             }
         }
         group(apps)
+    }
+}
+
+/// Endpoint id string of a device.
+fn device_id(dev: &IMMDevice) -> Option<String> {
+    // SAFETY: the returned PWSTR is freed with CoTaskMemFree exactly once.
+    unsafe {
+        let p = dev.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+/// Friendly name of a device ("Speakers (AB13X USB Audio)").
+fn friendly_name(dev: &IMMDevice) -> Option<String> {
+    // SAFETY: read-only property store; the PWSTR from PropVariantToStringAlloc
+    // is freed with CoTaskMemFree exactly once.
+    unsafe {
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let p: PWSTR = PropVariantToStringAlloc(&value).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
     }
 }
 

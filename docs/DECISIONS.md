@@ -101,3 +101,17 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Reason:** Windows has no public API for setting the default audio endpoint or for per-app output routing. Tools that do it rely on the undocumented `IPolicyConfig` / `IAudioPolicyConfig` COM interfaces. ENGINEERING_RULES prefers documented, supported APIs.
 
 **Revisit when:** The user explicitly accepts the risk of undocumented interfaces (they can break in Windows updates). Any such use must be isolated in `wimac-platform` behind a feature flag, with a fallback to Settings.
+
+## ADR-011: Switch the default audio device through the undocumented IPolicyConfig
+**Status:** Accepted (2026-11-09), at the user's request. Partly supersedes ADR-010.
+
+**Decision:** The volume panel lists the active output and input devices inside the panel (documented `EnumAudioEndpoints`). Picking one makes it the default for every role through `IPolicyConfig::SetDefaultEndpoint`. This is the undocumented COM interface Windows' own Sound settings use, and EarTrumpet and SoundSwitch use it too.
+
+**Constraints:**
+- The interface lives only in `apps/wimac-bar/src/policy.rs`.
+- Any failure, such as a Windows update changing the interface, falls back to opening Windows Sound settings, so the user can always switch devices.
+- No injection, registry writes or persistent state.
+
+**Risk:** Microsoft may change or remove `IPolicyConfig` without notice. Switching must be re-tested on each Windows feature update.
+
+**Revisit when:** Windows ships a public API for selecting the default endpoint.

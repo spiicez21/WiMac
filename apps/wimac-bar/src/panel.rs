@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::audio::{AppVolume, Audio};
+use crate::audio::{AppVolume, Audio, AudioDevice};
 use crate::bluetooth;
 use crate::gfx::Gfx;
 use crate::icons::Icons;
@@ -180,6 +180,8 @@ enum Page {
     Main,
     Wifi,
     Bluetooth,
+    /// Output (`true`) or input device picker.
+    Devices(bool),
 }
 
 /// Pure: Wi-Fi page height in DIPs for `rows` list entries (min 1 message row).
@@ -438,6 +440,7 @@ struct PanelData {
     audio: Rc<Audio>,
     mixer: RefCell<Mixer>,
     drag: Cell<Option<Slider>>,
+    devices: RefCell<Vec<AudioDevice>>,
     icons: Rc<Icons>,
     /// Icon bitmaps by executable path, loaded once per panel.
     icon_cache: RefCell<std::collections::HashMap<String, Option<IWICBitmapSource>>>,
@@ -493,7 +496,7 @@ impl PanelData {
         match self.page.get() {
             Page::Main if self.kind == PanelKind::Volume => self.draw_mixer(),
             Page::Main => self.draw_main(),
-            Page::Wifi | Page::Bluetooth => self.draw_list(),
+            Page::Wifi | Page::Bluetooth | Page::Devices(_) => self.draw_list(),
         }
     }
 
@@ -508,7 +511,9 @@ impl PanelData {
                 )
             }
             Page::Main => self.kind.size(),
-            Page::Wifi | Page::Bluetooth => (self.kind.size().0, wifi_page_height(self.list_len())),
+            Page::Wifi | Page::Bluetooth | Page::Devices(_) => {
+                (self.kind.size().0, wifi_page_height(self.list_len()))
+            }
         }
     }
 
@@ -517,6 +522,12 @@ impl PanelData {
         self.page.set(page);
         if page == Page::Bluetooth {
             self.radios.refresh();
+        }
+        if let Page::Devices(output) = page {
+            *self.devices.borrow_mut() = self.audio.devices(output);
+        }
+        if page == Page::Main && self.kind == PanelKind::Volume {
+            self.load_mixer();
         }
         if page == Page::Wifi {
             self.wifi.scan();
@@ -823,6 +834,26 @@ impl PanelData {
                     })
                     .collect()),
             },
+            Page::Devices(output) => {
+                let devices = self.devices.borrow();
+                if devices.is_empty() {
+                    return Err("No devices found");
+                }
+                Ok(devices
+                    .iter()
+                    .map(|d| ListRow {
+                        glyph: if output {
+                            status::volume_glyph(1.0, false)
+                        } else {
+                            GLYPH_MIC
+                        },
+                        lock: false,
+                        name: d.name.clone(),
+                        right: d.is_default.then_some("In use"),
+                        highlight: d.is_default,
+                    })
+                    .collect())
+            }
             Page::Main => Ok(Vec::new()),
         }
     }
@@ -853,16 +884,18 @@ impl PanelData {
         )
     }
 
-    /// Title, switch state and footer link text for the current list page.
-    fn list_meta(&self) -> (&'static str, bool, &'static str) {
+    /// Title, switch state (`None` = no switch) and footer link text.
+    fn list_meta(&self) -> (&'static str, Option<bool>, &'static str) {
         let r = self.radios.snapshot();
         match self.page.get() {
             Page::Bluetooth => (
                 "Bluetooth",
-                r.bluetooth == Some(true),
+                Some(r.bluetooth == Some(true)),
                 "More Bluetooth settings",
             ),
-            _ => ("Wi-Fi", r.wifi == Some(true), "More Wi-Fi settings"),
+            Page::Devices(true) => ("Output", None, "More sound settings"),
+            Page::Devices(false) => ("Input", None, "More sound settings"),
+            _ => ("Wi-Fi", Some(r.wifi == Some(true)), "More Wi-Fi settings"),
         }
     }
 
@@ -871,7 +904,8 @@ impl PanelData {
         let g = &self.gfx;
         let s = self.scale();
         let (w, h) = self.size();
-        let (title, on, footer) = self.list_meta();
+        let (title, switch_state, footer) = self.list_meta();
+        let on = switch_state == Some(true);
         let items = self.list_items();
         let (back, switch) = self.list_header();
         let rows = self.list_rows();
@@ -925,7 +959,9 @@ impl PanelData {
             let (tl, _, th) = g.layout(title, &g.label)?;
             draw(&tl, back.2 + 8.0, hy - th / 2.0, &text_b);
             let knob_x = if on { switch.2 - 10.0 } else { switch.0 + 10.0 };
-            if on {
+            if switch_state.is_none() {
+                // Device pages have no on/off switch.
+            } else if on {
                 dc.FillRoundedRectangle(&rr(switch, 10.0), &b(&c.accent)?);
             } else {
                 dc.DrawRoundedRectangle(&rr(switch, 10.0), &sec_b, 1.0, None);
@@ -940,7 +976,9 @@ impl PanelData {
             } else {
                 sec_b.clone()
             };
-            dc.FillEllipse(&knob, &knob_b);
+            if switch_state.is_some() {
+                dc.FillEllipse(&knob, &knob_b);
+            }
             dc.FillRectangle(
                 &D2D_RECT_F {
                     left: 0.0,
@@ -1025,7 +1063,7 @@ impl PanelData {
             switch.2 + 6.0,
             switch.3 + 8.0,
         );
-        if contains(switch_hit, x, y) {
+        if self.list_meta().1.is_some() && contains(switch_hit, x, y) {
             self.radios.toggle(if page == Page::Bluetooth {
                 Which::Bluetooth
             } else {
@@ -1034,16 +1072,30 @@ impl PanelData {
             return Action::None;
         }
         if y >= h - FOOTER_H {
-            open_uri(if page == Page::Bluetooth {
-                w!("ms-settings:bluetooth")
-            } else {
-                w!("ms-settings:network-wifi")
+            open_uri(match page {
+                Page::Bluetooth => w!("ms-settings:bluetooth"),
+                Page::Devices(_) => w!("ms-settings:sound"),
+                _ => w!("ms-settings:network-wifi"),
             });
             return Action::Close;
         }
         let Some(row) = self.list_rows().iter().position(|r| contains(*r, x, y)) else {
             return Action::None;
         };
+        if let Page::Devices(_) = page {
+            let id = self.devices.borrow().get(row).map(|d| d.id.clone());
+            if let Some(id) = id {
+                if let Err(e) = crate::policy::set_default_device(&id) {
+                    // Undocumented API failed (ADR-011): fall back to Windows.
+                    eprintln!("wimac-bar: could not switch device ({e}); opening Sound settings");
+                    open_uri(w!("ms-settings:sound"));
+                    return Action::Close;
+                }
+                // Back to the mixer, now showing the new device.
+                self.show_page(Page::Main);
+            }
+            return Action::None;
+        }
         if page == Page::Bluetooth {
             // Connecting audio/input devices is handled by Windows.
             if self.list_items().is_ok() {
@@ -1386,10 +1438,9 @@ impl PanelData {
         }
         for (entry, top) in self.mixer_entries() {
             match entry {
-                MixEntry::Device(_) if (top..top + LABEL_H).contains(&y) => {
-                    // Switching the default device has no public API: use Windows.
-                    open_uri(w!("ms-settings:sound"));
-                    return Action::Close;
+                MixEntry::Device(output) if (top..top + LABEL_H).contains(&y) => {
+                    self.show_page(Page::Devices(output));
+                    return Action::None;
                 }
                 MixEntry::Row(which) if (top..top + SLIDER_H).contains(&y) => {
                     let (tl, tr) = self.track_for(which);
@@ -1549,6 +1600,7 @@ impl Panel {
             audio: deps.audio,
             mixer: RefCell::new(Mixer::default()),
             drag: Cell::new(None),
+            devices: RefCell::new(Vec::new()),
             icons: deps.icons,
             icon_cache: RefCell::new(std::collections::HashMap::new()),
             dpi,
@@ -1584,6 +1636,14 @@ impl Panel {
         // SAFETY: `data` is valid while the panel lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
             d.show_page(Page::Wifi);
+        }
+    }
+
+    /// Switch to the output-device picker (tests and screenshots).
+    pub fn show_output_devices(&self) {
+        // SAFETY: `data` is valid while the panel lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.show_page(Page::Devices(true));
         }
     }
 
