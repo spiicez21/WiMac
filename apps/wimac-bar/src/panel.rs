@@ -32,16 +32,22 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Accessibility::{
+    IRawElementProviderSimple, UIA_AutomationFocusChangedEventId, UiaRaiseAutomationEvent,
+    UiaReturnRawElementProvider, UiaRootObjectId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
     LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -358,6 +364,15 @@ struct ListRow {
     highlight: bool,
 }
 
+/// A control reachable with Tab.
+struct Focusable {
+    rect: Rect,
+    /// Screen-reader description, e.g. "Volume, 61%".
+    label: String,
+    /// Arrow keys adjust this slider when focused.
+    slider: Option<Slider>,
+}
+
 /// Clickable regions in DIPs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
@@ -460,6 +475,11 @@ struct PanelData {
     radios: Rc<Radios>,
     dragging: Cell<bool>,
     owner_thread: u32,
+    /// Keyboard focus index into `focusables()`; `None` until the keyboard is used.
+    focus: Cell<Option<usize>>,
+    /// Accessible name (panel + focused control), read by the UIA provider.
+    name: std::sync::Arc<std::sync::Mutex<String>>,
+    provider: IRawElementProviderSimple,
 }
 
 impl PanelData {
@@ -530,6 +550,10 @@ impl PanelData {
     /// Switch page, resizing the window and its surface to fit.
     fn show_page(&self, page: Page) {
         self.page.set(page);
+        if self.focus.get().is_some() {
+            // Keyboard mode: start the new page at its first control.
+            self.focus.set(Some(0));
+        }
         if page == Page::Bluetooth {
             self.radios.refresh();
         }
@@ -757,6 +781,7 @@ impl PanelData {
                     &text_b,
                 );
             }
+            self.draw_focus(&dc)?;
             self.surface.borrow().EndDraw()?;
         }
         self.gfx.commit()
@@ -1069,6 +1094,7 @@ impl PanelData {
             );
             let (fl, _, fh) = text(footer)?;
             draw(&fl, PAD, top + FOOTER_H / 2.0 - fh / 2.0, &sec_b);
+            self.draw_focus(&dc)?;
             self.surface.borrow().EndDraw()?;
         }
         self.gfx.commit()
@@ -1441,6 +1467,7 @@ impl PanelData {
                     }
                 }
             }
+            self.draw_focus(&dc)?;
             self.surface.borrow().EndDraw()?;
         }
         self.gfx.commit()
@@ -1484,6 +1511,254 @@ impl PanelData {
             }
         }
         Action::None
+    }
+
+    /// Keyboard-focusable controls on the current page, in Tab order.
+    fn focusables(&self) -> Vec<Focusable> {
+        let (w, h) = self.size();
+        let item = |rect: Rect, label: String, slider: Option<Slider>| Focusable {
+            rect,
+            label,
+            slider,
+        };
+        let pct = |v: f32| format!("{}%", (v * 100.0).round() as u32);
+        let mut out = Vec::new();
+        match self.page.get() {
+            Page::Main if self.kind == PanelKind::Control => {
+                let l = layout(self.kind);
+                let r = self.radios.snapshot();
+                let state = |b: Option<bool>| match b {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unavailable",
+                };
+                if let (Some(t), Some(m)) = (l.wifi, l.wifi_more) {
+                    out.push(item(
+                        (t.0, t.1, m.0, t.3),
+                        format!("Wi-Fi, {}", state(r.wifi)),
+                        None,
+                    ));
+                    out.push(item(m, "Wi-Fi networks".into(), None));
+                }
+                if let (Some(t), Some(m)) = (l.bluetooth, l.bt_more) {
+                    out.push(item(
+                        (t.0, t.1, m.0, t.3),
+                        format!("Bluetooth, {}", state(r.bluetooth)),
+                        None,
+                    ));
+                    out.push(item(m, "Bluetooth devices".into(), None));
+                }
+                if let Some(t) = l.hotspot {
+                    out.push(item(
+                        t,
+                        format!("Mobile hotspot, {}", state(r.hotspot)),
+                        None,
+                    ));
+                }
+                if let Some(t) = l.cast {
+                    out.push(item(t, "Cast to a wireless display".into(), None));
+                }
+                let (level, muted) = self.volume();
+                out.push(item(
+                    l.mute,
+                    format!("Mute, {}", if muted { "muted" } else { "not muted" }),
+                    None,
+                ));
+                let (tl, tr, ty) = l.track;
+                out.push(item(
+                    (tl - 10.0, ty - 14.0, tr + 10.0, ty + 14.0),
+                    format!("Volume, {}", pct(level)),
+                    Some(Slider::Master),
+                ));
+                if let Some(s) = l.settings {
+                    out.push(item(s, "Settings".into(), None));
+                }
+            }
+            Page::Main => {
+                for (entry, top) in self.mixer_entries() {
+                    match entry {
+                        MixEntry::Device(output) => {
+                            let m = self.mixer.borrow();
+                            let name = if output {
+                                m.out_name.clone()
+                            } else {
+                                m.in_name.clone().unwrap_or_default()
+                            };
+                            let kind = if output {
+                                "Output device"
+                            } else {
+                                "Input device"
+                            };
+                            out.push(item(
+                                (PAD - 4.0, top, w - PAD + 4.0, top + LABEL_H),
+                                format!("{kind}, {name}"),
+                                None,
+                            ));
+                        }
+                        MixEntry::Row(which) => {
+                            let ty = top + SLIDER_H / 2.0;
+                            let (value, muted) = self.slider_value(which);
+                            let name = match which {
+                                Slider::Master => "Speakers".to_string(),
+                                Slider::Mic => "Microphone".to_string(),
+                                Slider::App(i) => self
+                                    .mixer
+                                    .borrow()
+                                    .apps
+                                    .get(i)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default(),
+                            };
+                            let button = match which {
+                                Slider::App(_) => {
+                                    (PAD - 4.0, ty - 14.0, PAD + APP_NAME_W, ty + 14.0)
+                                }
+                                _ => (PAD, ty - 14.0, PAD + BUTTON, ty + 14.0),
+                            };
+                            out.push(item(
+                                button,
+                                format!(
+                                    "Mute {name}, {}",
+                                    if muted { "muted" } else { "not muted" }
+                                ),
+                                None,
+                            ));
+                            let (tl, tr) = self.track_for(which);
+                            out.push(item(
+                                (tl - 10.0, ty - 14.0, tr + 10.0, ty + 14.0),
+                                format!("{name} volume, {}", pct(value)),
+                                Some(which),
+                            ));
+                        }
+                        MixEntry::AppsHeader => {}
+                    }
+                }
+            }
+            _ => {
+                let (title, switch_state, footer) = self.list_meta();
+                let (back, switch) = self.list_header();
+                out.push(item(back, "Back".into(), None));
+                if let Some(on) = switch_state {
+                    out.push(item(
+                        switch,
+                        format!("{title}, {}", if on { "on" } else { "off" }),
+                        None,
+                    ));
+                }
+                if let Ok(rows) = self.list_items() {
+                    for (row, rect) in rows.iter().zip(self.list_rows()) {
+                        let extra = row.right.map(|r| format!(", {r}")).unwrap_or_default();
+                        out.push(item(rect, format!("{}{extra}", row.name), None));
+                    }
+                }
+                out.push(item((0.0, h - FOOTER_H, w, h), footer.to_string(), None));
+            }
+        }
+        out
+    }
+
+    /// Move keyboard focus by `delta` (wrapping) and announce it.
+    fn move_focus(&self, delta: i32) {
+        let n = self.focusables().len() as i32;
+        if n == 0 {
+            return;
+        }
+        let next = match self.focus.get() {
+            None if delta >= 0 => 0,
+            None => n - 1,
+            Some(i) => (i as i32 + delta).rem_euclid(n),
+        };
+        self.focus.set(Some(next as usize));
+        self.announce();
+    }
+
+    /// Activate the focused control as if it were clicked.
+    fn activate_focus(&self) -> Action {
+        let Some(f) = self
+            .focus
+            .get()
+            .and_then(|i| self.focusables().into_iter().nth(i))
+        else {
+            return Action::None;
+        };
+        if f.slider.is_some() {
+            return Action::None;
+        }
+        let (x, y) = ((f.rect.0 + f.rect.2) / 2.0, (f.rect.1 + f.rect.3) / 2.0);
+        let action = self.pointer(WM_LBUTTONDOWN, x, y);
+        let _ = self.pointer(WM_LBUTTONUP, x, y);
+        action
+    }
+
+    /// Adjust the focused slider by `delta`; false if focus is not a slider.
+    fn adjust_focus(&self, delta: f32) -> bool {
+        let Some(which) = self
+            .focus
+            .get()
+            .and_then(|i| self.focusables().into_iter().nth(i))
+            .and_then(|f| f.slider)
+        else {
+            return false;
+        };
+        let (value, _) = self.slider_value(which);
+        self.set_slider(which, value + delta);
+        self.announce();
+        true
+    }
+
+    /// Publish the focused control's description to UI Automation and raise
+    /// a focus event so screen readers (Narrator, NVDA) announce it.
+    fn announce(&self) {
+        let label = self
+            .focus
+            .get()
+            .and_then(|i| self.focusables().into_iter().nth(i))
+            .map(|f| f.label)
+            .unwrap_or_default();
+        let title = match (self.kind, self.page.get()) {
+            (_, Page::Wifi) => "Wi-Fi",
+            (_, Page::Bluetooth) => "Bluetooth",
+            (_, Page::Devices(true)) => "Output devices",
+            (_, Page::Devices(false)) => "Input devices",
+            (PanelKind::Volume, _) => "Volume",
+            (PanelKind::Control, _) => "Control Center",
+        };
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = if label.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}: {label}")
+        };
+        // SAFETY: valid provider for this live window.
+        let _ =
+            unsafe { UiaRaiseAutomationEvent(&self.provider, UIA_AutomationFocusChangedEventId) };
+    }
+
+    /// Fluent-style focus ring around the focused control (keyboard use only).
+    fn draw_focus(&self, dc: &ID2D1DeviceContext) -> Result<()> {
+        let Some(f) = self
+            .focus
+            .get()
+            .and_then(|i| self.focusables().into_iter().nth(i))
+        else {
+            return Ok(());
+        };
+        let r = f.rect;
+        let ring = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.0 - 2.0,
+                top: r.1 - 2.0,
+                right: r.2 + 2.0,
+                bottom: r.3 + 2.0,
+            },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        // SAFETY: called between BeginDraw and EndDraw on this context.
+        unsafe {
+            let brush = dc.CreateSolidColorBrush(&self.colors.text, None)?;
+            dc.DrawRoundedRectangle(&ring, &brush, 2.0, None);
+        }
+        Ok(())
     }
 
     fn key(&self, vk: u16) -> bool {
@@ -1616,6 +1891,10 @@ impl Panel {
             target.SetRoot(&visual)?;
             (target, visual, surface)
         };
+        let name = std::sync::Arc::new(std::sync::Mutex::new(String::from(match kind {
+            PanelKind::Volume => "Volume",
+            PanelKind::Control => "Control Center",
+        })));
         let data = Box::into_raw(Box::new(PanelData {
             kind,
             gfx: deps.gfx,
@@ -1637,6 +1916,9 @@ impl Panel {
             radios: deps.radios,
             dragging: Cell::new(false),
             owner_thread: deps.owner_thread,
+            focus: Cell::new(None),
+            provider: crate::uia::BarProvider::create(hwnd, name.clone()),
+            name,
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
         unsafe {
@@ -1657,6 +1939,16 @@ impl Panel {
             data,
             kind,
         })
+    }
+
+    /// Start in keyboard mode with the first control focused (hotkey open).
+    pub fn focus_first(&self) {
+        // SAFETY: `data` is valid while the panel lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.focus.set(Some(0));
+            d.announce();
+            let _ = d.draw();
+        }
     }
 
     /// Switch to the Wi-Fi page (tests and screenshots).
@@ -1741,14 +2033,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             close();
             LRESULT(0)
         }
-        WM_KEYDOWN if wparam.0 == usize::from(VK_ESCAPE.0) => {
-            close();
-            LRESULT(0)
+        WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
+            // SAFETY: handing UIA this panel's provider, as documented.
+            unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &d.provider) }
         }
         WM_KEYDOWN => {
-            if d.key(wparam.0 as u16) {
-                let _ = d.draw();
+            let vk = wparam.0 as u16;
+            // SAFETY: reads the current keyboard state; no preconditions.
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            let focused = d.focus.get().is_some();
+            match vk {
+                v if v == VK_ESCAPE.0 => {
+                    if d.page.get() != Page::Main {
+                        d.show_page(Page::Main);
+                        d.announce();
+                    } else {
+                        close();
+                    }
+                }
+                v if v == VK_TAB.0 => d.move_focus(if shift { -1 } else { 1 }),
+                v if (v == VK_RETURN.0 || v == VK_SPACE.0) && focused => {
+                    if d.activate_focus() == Action::Close {
+                        close();
+                        return LRESULT(0);
+                    }
+                    d.announce();
+                }
+                v if (v == VK_LEFT.0 || v == VK_DOWN.0) && d.adjust_focus(-0.02) => {}
+                v if (v == VK_RIGHT.0 || v == VK_UP.0) && d.adjust_focus(0.02) => {}
+                v if v == VK_DOWN.0 && focused => d.move_focus(1),
+                v if v == VK_UP.0 && focused => d.move_focus(-1),
+                v => {
+                    d.key(v);
+                }
             }
+            let _ = d.draw();
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
