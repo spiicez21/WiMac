@@ -69,3 +69,12 @@ Keep a short record of important decisions. Add a new dated section rather than 
 - Multi-monitor and mixed-DPI behaviour is still unverified on real hardware.
 
 **Revisit when:** UIA or text-input requirements (for example launcher search) grow beyond what hand-built controls can reasonably support.
+
+## ADR-008: Status items are WiMac indicators; the system tray stays in the taskbar
+**Status:** Accepted (2026-11-09)
+
+**Decision:** The top bar shows WiMac's own volume, network and battery indicators. They are driven by Core Audio endpoint callbacks, network connectivity-hint notifications and `WM_POWERBROADCAST`, so nothing is polled. Clicking them opens Windows Quick Settings (`ms-actioncenter:controlcenter`), and clicking the clock opens the notification centre (`ms-actioncenter:`). Third-party notification-area (tray) icons are **not** moved into the bar.
+
+**Reason:** Tray icons are registered with whichever process owns `Shell_TrayWnd` (Explorer's taskbar). Hosting them means replacing or impersonating the shell tray, which ADR-001 and the product guardrails exclude from the MVP. Opening the native flyouts gives users the full set of Windows controls without duplicating privileged settings (PRODUCT_SPEC §4 "Not in MVP").
+
+**Revisit when:** A shell-integration proposal (M6) with recovery testing exists.
