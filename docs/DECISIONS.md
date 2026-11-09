@@ -92,3 +92,12 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Reason:** Windows 11 has no supported way to put the taskbar at the top. The known registry workaround is unsupported, is partly broken on current builds, and changes taskbar settings, which CLAUDE.md forbids. Windows also always positions Quick Settings relative to the taskbar.
 
 **Revisit when:** Windows offers a supported taskbar position setting.
+
+## ADR-010: Volume mixer uses documented Core Audio; device switching goes through Windows
+**Status:** Accepted (2026-11-09)
+
+**Decision:** The volume panel shows the default output and input device names, the master volume, microphone level and mute, and per-app volume and mute. These use documented Core Audio interfaces: `IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IAudioSessionManager2` and `ISimpleAudioVolume`. App names come from each executable's `FileDescription`, as in Windows' own mixer. Changing the **default** device opens Windows Sound settings.
+
+**Reason:** Windows has no public API for setting the default audio endpoint or for per-app output routing. Tools that do it rely on the undocumented `IPolicyConfig` / `IAudioPolicyConfig` COM interfaces. ENGINEERING_RULES prefers documented, supported APIs.
+
+**Revisit when:** The user explicitly accepts the risk of undocumented interfaces (they can break in Windows updates). Any such use must be isolated in `wimac-platform` behind a feature flag, with a fallback to Settings.

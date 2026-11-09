@@ -10,6 +10,8 @@
 #[cfg(windows)]
 mod appbar;
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod bar;
 #[cfg(windows)]
 mod bluetooth;
@@ -162,6 +164,7 @@ mod app {
         let sources = StatusSources::start(ui_thread);
         let radios = Rc::new(Radios::start(ui_thread));
         let wifi = Rc::new(crate::wifi::Wifi::open(ui_thread));
+        let audio = Rc::new(crate::audio::Audio::new()?);
         let gfx = Rc::new(Gfx::new()?);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
@@ -263,6 +266,7 @@ mod app {
                                 endpoint: sources.endpoint(),
                                 radios: radios.clone(),
                                 wifi: wifi.clone(),
+                                audio: audio.clone(),
                                 owner_thread: ui_thread,
                             },
                             kind,

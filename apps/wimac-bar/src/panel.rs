@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::audio::{AppVolume, Audio};
 use crate::bluetooth;
 use crate::gfx::Gfx;
 use crate::radios::{Radios, Which};
@@ -76,6 +77,87 @@ const GLYPH_WIFI: char = '\u{E701}';
 const GLYPH_BLUETOOTH: char = '\u{E702}';
 const GLYPH_SETTINGS: char = '\u{E713}';
 const GLYPH_CHEVRON: char = '\u{E76C}';
+const GLYPH_MIC: char = '\u{E720}';
+const GLYPH_MIC_OFF: char = '\u{EC54}';
+
+/// Mixer: device-name label row height.
+const LABEL_H: f32 = 26.0;
+/// Mixer: slider row height.
+const SLIDER_H: f32 = 40.0;
+/// Mixer: width of the app-name column.
+const APP_NAME_W: f32 = 92.0;
+/// Mixer: most app rows shown.
+const MAX_APPS: usize = 6;
+
+/// A slider in the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    Master,
+    Mic,
+    App(usize),
+}
+
+/// One vertical element of the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixEntry {
+    /// Default device name; `true` = output.
+    Device(bool),
+    /// "Apps" section label with a divider above.
+    AppsHeader,
+    Row(Slider),
+}
+
+/// Pure: mixer elements and their top y (DIPs).
+fn mixer_entries(has_mic: bool, apps: usize) -> Vec<(MixEntry, f32)> {
+    // (entry, height, extra gap before it)
+    let mut items = vec![
+        (MixEntry::Device(true), LABEL_H, 0.0),
+        (MixEntry::Row(Slider::Master), SLIDER_H, 0.0),
+    ];
+    if has_mic {
+        items.push((MixEntry::Device(false), LABEL_H, 0.0));
+        items.push((MixEntry::Row(Slider::Mic), SLIDER_H, 0.0));
+    }
+    if apps > 0 {
+        items.push((MixEntry::AppsHeader, LABEL_H, 8.0));
+        for i in 0..apps.min(MAX_APPS) {
+            items.push((MixEntry::Row(Slider::App(i)), SLIDER_H, 0.0));
+        }
+    }
+    let mut y = PAD - 4.0;
+    items
+        .into_iter()
+        .map(|(e, h, gap)| {
+            y += gap;
+            let top = y;
+            y += h;
+            (e, top)
+        })
+        .collect()
+}
+
+/// Pure: mixer height for the given content.
+fn mixer_height(has_mic: bool, apps: usize) -> f32 {
+    let entries = mixer_entries(has_mic, apps);
+    let (last, top) = entries
+        .last()
+        .copied()
+        .unwrap_or((MixEntry::AppsHeader, 0.0));
+    let h = match last {
+        MixEntry::Row(_) => SLIDER_H,
+        _ => LABEL_H,
+    };
+    top + h + PAD - 4.0
+}
+
+/// Snapshot of the mixer's devices and apps.
+#[derive(Default)]
+struct Mixer {
+    out_name: String,
+    in_name: Option<String>,
+    mic: Option<IAudioEndpointVolume>,
+    apps: Vec<AppVolume>,
+}
 const GLYPH_BACK: char = '\u{E72B}';
 const GLYPH_LOCK: char = '\u{E72E}';
 /// Wi-Fi signal glyphs for 1..=4 bars.
@@ -123,7 +205,8 @@ impl PanelKind {
     /// Size in DIPs.
     pub fn size(self) -> (f32, f32) {
         match self {
-            Self::Volume => (272.0, 52.0),
+            // Initial size; the mixer re-fits itself to its content on open.
+            Self::Volume => (340.0, 120.0),
             Self::Control => (340.0, PAD + TILE_H + 8.0 + ROW_H + FOOTER_H),
         }
     }
@@ -348,6 +431,9 @@ struct PanelData {
     page: Cell<Page>,
     wifi: Rc<Wifi>,
     wifi_list: RefCell<WifiList>,
+    audio: Rc<Audio>,
+    mixer: RefCell<Mixer>,
+    drag: Cell<Option<Slider>>,
     dpi: u32,
     colors: Colors,
     endpoint: Option<IAudioEndpointVolume>,
@@ -398,6 +484,7 @@ impl PanelData {
 
     fn draw(&self) -> Result<()> {
         match self.page.get() {
+            Page::Main if self.kind == PanelKind::Volume => self.draw_mixer(),
             Page::Main => self.draw_main(),
             Page::Wifi | Page::Bluetooth => self.draw_list(),
         }
@@ -406,6 +493,13 @@ impl PanelData {
     /// Size in DIPs for the current page.
     fn size(&self) -> (f32, f32) {
         match self.page.get() {
+            Page::Main if self.kind == PanelKind::Volume => {
+                let m = self.mixer.borrow();
+                (
+                    self.kind.size().0,
+                    mixer_height(m.mic.is_some(), m.apps.len()),
+                )
+            }
             Page::Main => self.kind.size(),
             Page::Wifi | Page::Bluetooth => (self.kind.size().0, wifi_page_height(self.list_len())),
         }
@@ -634,6 +728,9 @@ impl PanelData {
     fn pointer(&self, msg: u32, x: f32, y: f32) -> Action {
         if self.page.get() != Page::Main {
             return self.pointer_list(msg, x, y);
+        }
+        if self.kind == PanelKind::Volume {
+            return self.pointer_mixer(msg, x, y);
         }
         let l = layout(self.kind);
         let (tl, tr, ty) = l.track;
@@ -973,6 +1070,299 @@ impl PanelData {
         }
     }
 
+    /// Reload device names, microphone and app sessions (on open).
+    fn load_mixer(&self) {
+        let a = &self.audio;
+        *self.mixer.borrow_mut() = Mixer {
+            out_name: a
+                .device_name(true)
+                .unwrap_or_else(|| "No output device".into()),
+            in_name: a.device_name(false),
+            mic: a.microphone(),
+            apps: a.apps(),
+        };
+    }
+
+    /// Mixer entries with their top y in DIPs.
+    fn mixer_entries(&self) -> Vec<(MixEntry, f32)> {
+        let m = self.mixer.borrow();
+        mixer_entries(m.mic.is_some(), m.apps.len())
+    }
+
+    fn slider_value(&self, which: Slider) -> (f32, bool) {
+        let m = self.mixer.borrow();
+        let ep = |e: Option<&IAudioEndpointVolume>| {
+            e.and_then(|ep| {
+                // SAFETY: valid endpoint interface.
+                unsafe {
+                    Some((
+                        ep.GetMasterVolumeLevelScalar().ok()?,
+                        ep.GetMute().ok()?.as_bool(),
+                    ))
+                }
+            })
+            .unwrap_or((0.0, true))
+        };
+        match which {
+            Slider::Master => ep(self.endpoint.as_ref()),
+            Slider::Mic => ep(m.mic.as_ref()),
+            Slider::App(i) => m
+                .apps
+                .get(i)
+                .map(|a| (a.volume, a.muted))
+                .unwrap_or((0.0, true)),
+        }
+    }
+
+    fn set_slider(&self, which: Slider, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        match which {
+            Slider::Master => self.set_volume(v),
+            Slider::Mic => {
+                if let Some(ep) = &self.mixer.borrow().mic {
+                    // SAFETY: valid endpoint; value clamped.
+                    unsafe {
+                        let _ = ep.SetMasterVolumeLevelScalar(v, std::ptr::null());
+                        if v > 0.0 {
+                            let _ = ep.SetMute(false, std::ptr::null());
+                        }
+                    }
+                }
+            }
+            Slider::App(i) => {
+                let mut m = self.mixer.borrow_mut();
+                if let Some(a) = m.apps.get_mut(i) {
+                    a.set_volume(v);
+                    a.reload();
+                }
+            }
+        }
+    }
+
+    fn toggle_slider_mute(&self, which: Slider) {
+        match which {
+            Slider::Master => self.toggle_mute(),
+            Slider::Mic => {
+                let (_, muted) = self.slider_value(Slider::Mic);
+                if let Some(ep) = &self.mixer.borrow().mic {
+                    // SAFETY: valid endpoint.
+                    let _ = unsafe { ep.SetMute(!muted, std::ptr::null()) };
+                }
+            }
+            Slider::App(i) => {
+                let mut m = self.mixer.borrow_mut();
+                if let Some(a) = m.apps.get_mut(i) {
+                    a.toggle_mute();
+                    a.reload();
+                }
+            }
+        }
+    }
+
+    /// Track `(left, right)` for a slider row: buttons for devices, a name for apps.
+    fn track_for(&self, which: Slider) -> (f32, f32) {
+        let (w, _) = self.size();
+        let lead = match which {
+            Slider::App(_) => PAD + APP_NAME_W + 10.0,
+            _ => PAD + BUTTON + 14.0,
+        };
+        (lead, w - PAD - VALUE_W - 6.0)
+    }
+
+    fn draw_mixer(&self) -> Result<()> {
+        let c = &self.colors;
+        let g = &self.gfx;
+        let s = self.scale();
+        let (w, h) = self.size();
+        let entries = self.mixer_entries();
+        let text = |t: &str| g.layout(t, &g.regular);
+        let icon = |ch: char| g.layout(&ch.to_string(), &g.icons);
+
+        let mut offset = POINT::default();
+        // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
+        unsafe {
+            let dc: ID2D1DeviceContext = self.surface.borrow().BeginDraw(None, &mut offset)?;
+            dc.SetDpi(self.dpi as f32, self.dpi as f32);
+            dc.SetTransform(&Matrix3x2::translation(
+                offset.x as f32 / s,
+                offset.y as f32 / s,
+            ));
+            dc.Clear(Some(&D2D1_COLOR_F::default()));
+            let b = |col: &D2D1_COLOR_F| dc.CreateSolidColorBrush(col, None);
+            let rr = |r: Rect, rad: f32| D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.0,
+                    top: r.1,
+                    right: r.2,
+                    bottom: r.3,
+                },
+                radiusX: rad,
+                radiusY: rad,
+            };
+            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let draw = |layout: &IDWriteTextLayout, x: f32, y: f32, br: &ID2D1SolidColorBrush| {
+                dc.DrawTextLayout(at(x, y), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+            let clip = |l: f32, t: f32, r: f32, bt: f32| {
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: l,
+                        top: t,
+                        right: r,
+                        bottom: bt,
+                    },
+                    Default::default(),
+                );
+            };
+            let (text_b, sec_b, stroke_b) = (b(&c.text)?, b(&c.text_secondary)?, b(&c.stroke)?);
+            let (track_b, accent_b, ring_b) = (b(&c.track)?, b(&c.accent)?, b(&c.thumb_ring)?);
+            let half = 0.5 / s;
+            dc.FillRoundedRectangle(&rr((0.0, 0.0, w, h), 8.0), &b(&c.fill)?);
+            dc.DrawRoundedRectangle(
+                &rr((half, half, w - half, h - half), 8.0),
+                &stroke_b,
+                1.0 / s,
+                None,
+            );
+
+            for (entry, top) in &entries {
+                match entry {
+                    MixEntry::Device(output) => {
+                        let mid = top + LABEL_H / 2.0;
+                        let name = {
+                            let m = self.mixer.borrow();
+                            if *output {
+                                m.out_name.clone()
+                            } else {
+                                m.in_name.clone().unwrap_or_default()
+                            }
+                        };
+                        clip(PAD, *top, w - PAD - 20.0, top + LABEL_H);
+                        let (nl, _, nh) = text(&name)?;
+                        draw(&nl, PAD, mid - nh / 2.0, &sec_b);
+                        dc.PopAxisAlignedClip();
+                        let (cl, cw, ch) = icon(GLYPH_CHEVRON)?;
+                        draw(&cl, w - PAD - cw, mid - ch / 2.0, &sec_b);
+                    }
+                    MixEntry::AppsHeader => {
+                        dc.FillRectangle(
+                            &D2D_RECT_F {
+                                left: 0.0,
+                                top: top - 4.0,
+                                right: w,
+                                bottom: top - 4.0 + 1.0 / s,
+                            },
+                            &stroke_b,
+                        );
+                        let (al, _, ah) = text("Apps")?;
+                        draw(&al, PAD, top + LABEL_H / 2.0 - ah / 2.0, &sec_b);
+                    }
+                    MixEntry::Row(which) => {
+                        let ty = top + SLIDER_H / 2.0;
+                        let (value, muted) = self.slider_value(*which);
+                        match which {
+                            Slider::App(i) => {
+                                let name = self
+                                    .mixer
+                                    .borrow()
+                                    .apps
+                                    .get(*i)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default();
+                                clip(PAD, *top, PAD + APP_NAME_W, top + SLIDER_H);
+                                let (nl, _, nh) = text(&name)?;
+                                draw(
+                                    &nl,
+                                    PAD,
+                                    ty - nh / 2.0,
+                                    if muted { &sec_b } else { &text_b },
+                                );
+                                dc.PopAxisAlignedClip();
+                            }
+                            _ => {
+                                let btn = (PAD, ty - 14.0, PAD + BUTTON, ty + 14.0);
+                                dc.FillRoundedRectangle(&rr(btn, 4.0), &b(&c.control_fill)?);
+                                let glyph = if *which == Slider::Mic {
+                                    if muted { GLYPH_MIC_OFF } else { GLYPH_MIC }
+                                } else {
+                                    status::volume_glyph(value, muted)
+                                };
+                                let (gl, gw, gh) = icon(glyph)?;
+                                draw(&gl, PAD + BUTTON / 2.0 - gw / 2.0, ty - gh / 2.0, &text_b);
+                            }
+                        }
+                        let (tl, tr) = self.track_for(*which);
+                        let shown = if muted { 0.0 } else { value };
+                        let thumb_x = tl + (tr - tl) * shown;
+                        dc.FillRoundedRectangle(&rr((tl, ty - 2.0, tr, ty + 2.0), 2.0), &track_b);
+                        dc.FillRoundedRectangle(
+                            &rr((tl, ty - 2.0, thumb_x, ty + 2.0), 2.0),
+                            &accent_b,
+                        );
+                        let circle = |r: f32| D2D1_ELLIPSE {
+                            point: at(thumb_x, ty),
+                            radiusX: r,
+                            radiusY: r,
+                        };
+                        dc.FillEllipse(&circle(9.0), &ring_b);
+                        dc.DrawEllipse(&circle(9.0), &stroke_b, 1.0 / s, None);
+                        let dot = if self.drag.get() == Some(*which) {
+                            4.5
+                        } else {
+                            5.5
+                        };
+                        dc.FillEllipse(&circle(dot), &accent_b);
+                        let (pl, pw, ph) = text(&format!("{}%", (value * 100.0).round() as u32))?;
+                        draw(&pl, w - PAD - pw, ty - ph / 2.0, &sec_b);
+                    }
+                }
+            }
+            self.surface.borrow().EndDraw()?;
+        }
+        self.gfx.commit()
+    }
+
+    fn pointer_mixer(&self, msg: u32, x: f32, y: f32) -> Action {
+        if let Some(which) = self.drag.get() {
+            let (tl, tr) = self.track_for(which);
+            match msg {
+                WM_MOUSEMOVE => {
+                    self.set_slider(which, slider_value(x, tl, tr));
+                    return Action::Redraw;
+                }
+                WM_LBUTTONUP => {
+                    self.drag.set(None);
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
+        if msg != WM_LBUTTONDOWN {
+            return Action::None;
+        }
+        for (entry, top) in self.mixer_entries() {
+            match entry {
+                MixEntry::Device(_) if (top..top + LABEL_H).contains(&y) => {
+                    // Switching the default device has no public API: use Windows.
+                    open_uri(w!("ms-settings:sound"));
+                    return Action::Close;
+                }
+                MixEntry::Row(which) if (top..top + SLIDER_H).contains(&y) => {
+                    let (tl, tr) = self.track_for(which);
+                    if x < tl - 8.0 {
+                        self.toggle_slider_mute(which);
+                    } else {
+                        self.drag.set(Some(which));
+                        self.set_slider(which, slider_value(x, tl, tr));
+                    }
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
+        Action::None
+    }
+
     fn key(&self, vk: u16) -> bool {
         let (level, _) = self.volume();
         match vk {
@@ -1023,6 +1413,8 @@ pub struct PanelDeps {
     pub radios: Rc<Radios>,
     /// Native Wi-Fi session.
     pub wifi: Rc<Wifi>,
+    /// Core Audio access for the mixer.
+    pub audio: Rc<Audio>,
     /// UI thread for close requests.
     pub owner_thread: u32,
 }
@@ -1108,6 +1500,9 @@ impl Panel {
             page: Cell::new(Page::Main),
             wifi_list: RefCell::new(WifiList::Networks(Vec::new())),
             wifi: deps.wifi,
+            audio: deps.audio,
+            mixer: RefCell::new(Mixer::default()),
+            drag: Cell::new(None),
             dpi,
             colors: colors(mode, system_accent()),
             endpoint: deps.endpoint,
@@ -1118,6 +1513,11 @@ impl Panel {
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+            if kind == PanelKind::Volume {
+                (*data).load_mixer();
+                // Fit the window to the mixer's content.
+                (*data).show_page(Page::Main);
+            }
             (*data).draw()?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             // Allowed: our process received the click that opened the panel.
@@ -1151,6 +1551,11 @@ impl Panel {
     pub fn refresh(&self) {
         // SAFETY: `data` is valid while the panel lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
+            if d.kind == PanelKind::Volume {
+                for a in d.mixer.borrow_mut().apps.iter_mut() {
+                    a.reload();
+                }
+            }
             if d.page.get() == Page::Bluetooth {
                 // Device count may change: re-fit the page (no scan involved).
                 d.show_page(Page::Bluetooth);
@@ -1218,7 +1623,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Action::Redraw => {
                     // SAFETY: capture keeps drag events while the pointer leaves the panel.
                     unsafe {
-                        if msg == WM_LBUTTONDOWN && d.dragging.get() {
+                        if msg == WM_LBUTTONDOWN && (d.dragging.get() || d.drag.get().is_some()) {
                             SetCapture(hwnd);
                         } else if msg == WM_LBUTTONUP {
                             let _ = ReleaseCapture();
@@ -1314,9 +1719,22 @@ mod tests {
     }
 
     #[test]
-    fn volume_panel_is_a_single_compact_row() {
-        let l = layout(PanelKind::Volume);
-        assert!(l.wifi.is_none() && l.settings.is_none());
-        assert_eq!(PanelKind::Volume.size(), (272.0, 52.0));
+    fn mixer_layout_stacks_without_gaps_or_overlap() {
+        let e = mixer_entries(true, 3);
+        assert_eq!(e.len(), 2 + 2 + 1 + 3);
+        for pair in e.windows(2) {
+            assert!(pair[1].1 > pair[0].1, "entries go down the panel");
+        }
+        assert_eq!(e[1].0, MixEntry::Row(Slider::Master));
+        assert_eq!(e[3].0, MixEntry::Row(Slider::Mic));
+        assert_eq!(e[7].0, MixEntry::Row(Slider::App(2)));
+    }
+
+    #[test]
+    fn mixer_height_is_compact_and_capped() {
+        assert!(mixer_height(false, 0) < 90.0, "{}", mixer_height(false, 0));
+        assert!(mixer_height(true, 0) < mixer_height(true, 1));
+        assert_eq!(mixer_height(true, 50), mixer_height(true, MAX_APPS));
+        assert!(mixer_height(true, MAX_APPS) <= 430.0);
     }
 }
