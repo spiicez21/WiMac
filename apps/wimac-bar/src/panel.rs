@@ -1,6 +1,10 @@
 //! Drop-down panels anchored under bar icons, styled after Windows 11 Fluent
-//! flyouts: 8 px rounded corners, hairline border, accent-filled slider with a
-//! ringed thumb, Segoe Fluent Icons.
+//! flyouts: 8 DIP rounded corners, hairline border, accent fills, ringed slider
+//! thumb, Segoe Fluent Icons. Panels stay compact (see docs/M2_PLAN.md).
+//!
+//! - **Volume**: one row, mute button, slider, percentage.
+//! - **Control Center**: Wi-Fi and Bluetooth tiles, the volume row, and a
+//!   footer with battery level and a Settings button.
 //!
 //! A panel is activated so it can take keyboard input; it closes on Esc or when
 //! it loses activation (click elsewhere). One panel is open at a time.
@@ -12,8 +16,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -26,9 +32,10 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOW, SetForegroundWindow,
+    LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -37,6 +44,7 @@ use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::gfx::Gfx;
+use crate::radios::{Radios, Which};
 use crate::status;
 use crate::theme::Mode;
 
@@ -47,26 +55,56 @@ pub const WM_APP_OPEN_PANEL: u32 = WM_APP + 5;
 pub const WM_APP_CLOSE_PANEL: u32 = WM_APP + 6;
 const CLASS_NAME: PCWSTR = w!("WiMacPanel");
 
-/// Width and height of the volume panel in DIPs: one compact row.
-const VOLUME_SIZE: (f32, f32) = (272.0, 52.0);
 /// Panel padding (compact Fluent flyout rhythm).
 const PAD: f32 = 12.0;
 /// Square icon button size.
 const BUTTON: f32 = 32.0;
-/// Width reserved for the percentage label at the right.
+/// Width reserved for the percentage label at the right of a slider row.
 const VALUE_W: f32 = 36.0;
+/// Quick-setting tile height.
+const TILE_H: f32 = 52.0;
+/// Volume-row height inside the Control Center.
+const ROW_H: f32 = 44.0;
+/// Footer height inside the Control Center.
+const FOOTER_H: f32 = 40.0;
+
+const GLYPH_WIFI: char = '\u{E701}';
+const GLYPH_BLUETOOTH: char = '\u{E702}';
+const GLYPH_SETTINGS: char = '\u{E713}';
 
 /// Which panel to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelKind {
     /// Volume slider and mute.
     Volume = 1,
+    /// Wi-Fi, Bluetooth, volume, battery, settings.
+    Control = 2,
 }
 
 impl PanelKind {
     /// Decode a `wParam`.
     pub fn from_wparam(v: usize) -> Option<Self> {
-        (v == 1).then_some(Self::Volume)
+        match v {
+            1 => Some(Self::Volume),
+            2 => Some(Self::Control),
+            _ => None,
+        }
+    }
+
+    /// Size in DIPs.
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            Self::Volume => (272.0, 52.0),
+            Self::Control => (300.0, PAD + TILE_H + 8.0 + ROW_H + FOOTER_H),
+        }
+    }
+
+    /// Window title (also the accessible name).
+    fn title(self) -> PCWSTR {
+        match self {
+            Self::Volume => w!("Volume"),
+            Self::Control => w!("Control Center"),
+        }
     }
 }
 
@@ -77,6 +115,7 @@ struct Colors {
     stroke: D2D1_COLOR_F,
     text: D2D1_COLOR_F,
     text_secondary: D2D1_COLOR_F,
+    text_on_accent: D2D1_COLOR_F,
     track: D2D1_COLOR_F,
     thumb_ring: D2D1_COLOR_F,
     control_fill: D2D1_COLOR_F,
@@ -92,14 +131,35 @@ const fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+/// Pure: readable text colour on an accent fill (WCAG relative luminance).
+fn on_accent(accent: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let ch = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * ch(accent.r) + 0.7152 * ch(accent.g) + 0.0722 * ch(accent.b);
+    // Prefer white (as Windows does) whenever it meets WCAG AA (4.5:1);
+    // fall back to black on light accents.
+    if 1.05 / (lum + 0.05) >= 4.5 {
+        rgba(0xFFFFFF, 1.0)
+    } else {
+        rgba(0x000000, 0.90)
+    }
+}
+
 fn colors(mode: Mode, accent: D2D1_COLOR_F) -> Colors {
+    let text_on_accent = on_accent(accent);
     match mode {
-        // Windows 11 dark flyout tokens (acrylic fallback colours).
+        // Windows 11 dark flyout tokens (opaque until the backdrop works).
         Mode::Dark => Colors {
             fill: rgba(0x2C2C2C, 1.0),
             stroke: rgba(0xFFFFFF, 0.08),
             text: rgba(0xFFFFFF, 1.0),
             text_secondary: rgba(0xFFFFFF, 0.79),
+            text_on_accent,
             track: rgba(0xFFFFFF, 0.54),
             thumb_ring: rgba(0x454545, 1.0),
             control_fill: rgba(0xFFFFFF, 0.06),
@@ -110,6 +170,7 @@ fn colors(mode: Mode, accent: D2D1_COLOR_F) -> Colors {
             stroke: rgba(0x000000, 0.06),
             text: rgba(0x000000, 0.90),
             text_secondary: rgba(0x000000, 0.61),
+            text_on_accent,
             track: rgba(0x000000, 0.45),
             thumb_ring: rgba(0xFFFFFF, 1.0),
             control_fill: rgba(0xFFFFFF, 0.70),
@@ -165,14 +226,78 @@ pub fn place(
     (x.clamp(mon_left + margin, max_x), anchor.1 + margin)
 }
 
+/// Clickable regions in DIPs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    /// Mute button `(left, top, right, bottom)`.
+    mute: (f32, f32, f32, f32),
+    /// Slider track `(left, right, centre y)`.
+    track: (f32, f32, f32),
+    /// Wi-Fi and Bluetooth tiles (Control Center only).
+    wifi: Option<(f32, f32, f32, f32)>,
+    bluetooth: Option<(f32, f32, f32, f32)>,
+    /// Settings button (Control Center only).
+    settings: Option<(f32, f32, f32, f32)>,
+}
+
+/// Pure: layout for a panel kind.
+fn layout(kind: PanelKind) -> Layout {
+    let (w, _) = kind.size();
+    let row = |ty: f32| {
+        (
+            (PAD, ty - BUTTON / 2.0, PAD + BUTTON, ty + BUTTON / 2.0),
+            (PAD + BUTTON + 14.0, w - PAD - VALUE_W - 6.0, ty),
+        )
+    };
+    match kind {
+        PanelKind::Volume => {
+            let (mute, track) = row(kind.size().1 / 2.0);
+            Layout {
+                mute,
+                track,
+                wifi: None,
+                bluetooth: None,
+                settings: None,
+            }
+        }
+        PanelKind::Control => {
+            let tile_w = (w - 2.0 * PAD - 8.0) / 2.0;
+            let (top, bottom) = (PAD, PAD + TILE_H);
+            let row_y = bottom + 8.0 + ROW_H / 2.0;
+            let (mute, track) = row(row_y);
+            let footer_y = bottom + 8.0 + ROW_H + FOOTER_H / 2.0;
+            Layout {
+                mute,
+                track,
+                wifi: Some((PAD, top, PAD + tile_w, bottom)),
+                bluetooth: Some((PAD + tile_w + 8.0, top, w - PAD, bottom)),
+                settings: Some((w - PAD - 28.0, footer_y - 14.0, w - PAD, footer_y + 14.0)),
+            }
+        }
+    }
+}
+
+fn contains(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.2 && y >= r.1 && y < r.3
+}
+
+/// What a click did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    None,
+    Redraw,
+    Close,
+}
+
 /// State reachable from the panel's window procedure.
 struct PanelData {
+    kind: PanelKind,
     gfx: Rc<Gfx>,
     surface: IDCompositionSurface,
-    size_px: (u32, u32),
     dpi: u32,
     colors: Colors,
     endpoint: Option<IAudioEndpointVolume>,
+    radios: Rc<Radios>,
     dragging: Cell<bool>,
     owner_thread: u32,
 }
@@ -180,16 +305,6 @@ struct PanelData {
 impl PanelData {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
-    }
-
-    /// Slider track in DIPs: (left, right, centre y).
-    fn track(&self) -> (f32, f32, f32) {
-        let (w, _) = VOLUME_SIZE;
-        (
-            PAD + BUTTON + 14.0,
-            w - PAD - VALUE_W - 6.0,
-            VOLUME_SIZE.1 / 2.0,
-        )
     }
 
     fn volume(&self) -> (f32, bool) {
@@ -231,13 +346,16 @@ impl PanelData {
         let c = &self.colors;
         let g = &self.gfx;
         let s = self.scale();
-        let (w, h) = VOLUME_SIZE;
+        let (w, h) = self.kind.size();
+        let l = layout(self.kind);
         let (level, muted) = self.volume();
-        let pct = format!("{}%", (level * 100.0).round() as u32);
-        let (pct_l, pct_w, pct_h) = g.layout(&pct, &g.regular)?;
-        let icon = status::volume_glyph(level, muted).to_string();
-        let (icon_l, icon_w, icon_h) = g.layout(&icon, &g.icons)?;
-        let (tl, tr, ty) = self.track();
+        let radios = self.radios.snapshot();
+
+        let text = |t: &str| g.layout(t, &g.regular);
+        let icon = |ch: char| g.layout(&ch.to_string(), &g.icons);
+        let (pct_l, pct_w, pct_h) = text(&format!("{}%", (level * 100.0).round() as u32))?;
+        let (vol_l, vol_w, vol_h) = icon(status::volume_glyph(level, muted))?;
+        let (tl, tr, ty) = l.track;
         let thumb_x = tl + (tr - tl) * if muted { 0.0 } else { level };
 
         let mut offset = POINT::default();
@@ -251,87 +369,175 @@ impl PanelData {
             ));
             dc.Clear(Some(&D2D1_COLOR_F::default()));
             let b = |col: &D2D1_COLOR_F| dc.CreateSolidColorBrush(col, None);
-            let rr = |l: f32, t: f32, r: f32, bt: f32, rad: f32| D2D1_ROUNDED_RECT {
+            let rr = |r: (f32, f32, f32, f32), rad: f32| D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: l,
-                    top: t,
-                    right: r,
-                    bottom: bt,
+                    left: r.0,
+                    top: r.1,
+                    right: r.2,
+                    bottom: r.3,
                 },
                 radiusX: rad,
                 radiusY: rad,
             };
             let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let draw = |layout: &IDWriteTextLayout, x: f32, y: f32, br: &ID2D1SolidColorBrush| {
+                dc.DrawTextLayout(at(x, y), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+            let (text_b, sec_b, stroke_b) = (b(&c.text)?, b(&c.text_secondary)?, b(&c.stroke)?);
 
             // Card: fill + 1 px stroke, 8 DIP radius (DWM also rounds the window).
             let half = 0.5 / s;
-            dc.FillRoundedRectangle(&rr(0.0, 0.0, w, h, 8.0), &b(&c.fill)?);
+            dc.FillRoundedRectangle(&rr((0.0, 0.0, w, h), 8.0), &b(&c.fill)?);
             dc.DrawRoundedRectangle(
-                &rr(half, half, w - half, h - half, 8.0),
-                &b(&c.stroke)?,
+                &rr((half, half, w - half, h - half), 8.0),
+                &stroke_b,
                 1.0 / s,
                 None,
             );
 
-            // Row: [mute button] [slider] [percentage]
-            dc.FillRoundedRectangle(
-                &rr(PAD, ty - BUTTON / 2.0, PAD + BUTTON, ty + BUTTON / 2.0, 4.0),
-                &b(&c.control_fill)?,
-            );
-            dc.DrawTextLayout(
-                at(PAD + BUTTON / 2.0 - icon_w / 2.0, ty - icon_h / 2.0),
-                &icon_l,
-                &b(&c.text)?,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-            dc.DrawTextLayout(
-                at(w - PAD - pct_w, ty - pct_h / 2.0),
-                &pct_l,
-                &b(&c.text_secondary)?,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+            // Quick-setting tiles: accent when on, subtle when off.
+            let tiles = [
+                (
+                    l.wifi,
+                    GLYPH_WIFI,
+                    "Wi-Fi",
+                    radios.wifi,
+                    radios.network_name.clone(),
+                ),
+                (
+                    l.bluetooth,
+                    GLYPH_BLUETOOTH,
+                    "Bluetooth",
+                    radios.bluetooth,
+                    None,
+                ),
+            ];
+            for (rect, glyph, name, state, detail) in tiles {
+                let Some(r) = rect else { continue };
+                let on = state == Some(true);
+                let (fill, fg, fg2) = if on {
+                    (b(&c.accent)?, b(&c.text_on_accent)?, b(&c.text_on_accent)?)
+                } else {
+                    (b(&c.control_fill)?, text_b.clone(), sec_b.clone())
+                };
+                dc.FillRoundedRectangle(&rr(r, 6.0), &fill);
+                if !on {
+                    dc.DrawRoundedRectangle(&rr(r, 6.0), &stroke_b, 1.0 / s, None);
+                }
+                let (gl, gw, gh) = icon(glyph)?;
+                draw(
+                    &gl,
+                    r.0 + 12.0 + (16.0 - gw) / 2.0,
+                    (r.1 + r.3) / 2.0 - gh / 2.0,
+                    &fg,
+                );
+                let sub = match state {
+                    None => "Unavailable".to_string(),
+                    Some(false) => "Off".to_string(),
+                    Some(true) => detail.unwrap_or_else(|| "On".to_string()),
+                };
+                let (nl, _, nh) = g.layout(name, &g.label)?;
+                let (sl, _, sh) = text(&sub)?;
+                let mid = (r.1 + r.3) / 2.0;
+                draw(&nl, r.0 + 40.0, mid - nh + 1.0, &fg);
+                // Clip long network names to the tile.
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: r.0 + 40.0,
+                        top: r.1,
+                        right: r.2 - 8.0,
+                        bottom: r.3,
+                    },
+                    Default::default(),
+                );
+                draw(&sl, r.0 + 40.0, mid + sh * 0.0 - 1.0, &fg2);
+                dc.PopAxisAlignedClip();
+            }
 
-            // Slider: 4 DIP track, accent fill, 20 DIP ringed thumb with 12 DIP accent dot.
-            dc.FillRoundedRectangle(&rr(tl, ty - 2.0, tr, ty + 2.0, 2.0), &b(&c.track)?);
-            dc.FillRoundedRectangle(&rr(tl, ty - 2.0, thumb_x, ty + 2.0, 2.0), &b(&c.accent)?);
+            // Volume row: [mute button] [slider] [percentage].
+            dc.FillRoundedRectangle(&rr(l.mute, 4.0), &b(&c.control_fill)?);
+            let (mx, my) = ((l.mute.0 + l.mute.2) / 2.0, (l.mute.1 + l.mute.3) / 2.0);
+            draw(&vol_l, mx - vol_w / 2.0, my - vol_h / 2.0, &text_b);
+            draw(&pct_l, w - PAD - pct_w, ty - pct_h / 2.0, &sec_b);
+            dc.FillRoundedRectangle(&rr((tl, ty - 2.0, tr, ty + 2.0), 2.0), &b(&c.track)?);
+            dc.FillRoundedRectangle(&rr((tl, ty - 2.0, thumb_x, ty + 2.0), 2.0), &b(&c.accent)?);
             let circle = |r: f32| D2D1_ELLIPSE {
                 point: at(thumb_x, ty),
                 radiusX: r,
                 radiusY: r,
             };
             dc.FillEllipse(&circle(10.0), &b(&c.thumb_ring)?);
-            dc.DrawEllipse(&circle(10.0), &b(&c.stroke)?, 1.0 / s, None);
+            dc.DrawEllipse(&circle(10.0), &stroke_b, 1.0 / s, None);
             let dot = if self.dragging.get() { 5.0 } else { 6.0 };
             dc.FillEllipse(&circle(dot), &b(&c.accent)?);
+
+            // Footer: divider, battery, settings.
+            if let Some(set) = l.settings {
+                let top = h - FOOTER_H;
+                dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top,
+                        right: w,
+                        bottom: top + 1.0 / s,
+                    },
+                    &stroke_b,
+                );
+                let fy = (set.1 + set.3) / 2.0;
+                if let Some((pct, charging)) = status::read_battery() {
+                    let (bl, _, bh) = icon(status::battery_glyph(pct, charging))?;
+                    draw(&bl, PAD, fy - bh / 2.0, &text_b);
+                    let (tl2, _, th2) = text(&format!("{pct}%"))?;
+                    draw(&tl2, PAD + 24.0, fy - th2 / 2.0, &text_b);
+                }
+                let (sl, sw, sh) = icon(GLYPH_SETTINGS)?;
+                draw(
+                    &sl,
+                    (set.0 + set.2) / 2.0 - sw / 2.0,
+                    fy - sh / 2.0,
+                    &text_b,
+                );
+            }
             self.surface.EndDraw()?;
         }
         self.gfx.commit()
     }
 
-    /// Handle input in DIP coordinates; returns true if a redraw is needed.
-    fn pointer(&self, msg: u32, x: f32, y: f32) -> bool {
-        let (tl, tr, ty) = self.track();
+    /// Handle pointer input in DIPs.
+    fn pointer(&self, msg: u32, x: f32, y: f32) -> Action {
+        let l = layout(self.kind);
+        let (tl, tr, ty) = l.track;
         match msg {
-            WM_LBUTTONDOWN
-                if (y - ty).abs() <= BUTTON / 2.0 && (PAD..=PAD + BUTTON).contains(&x) =>
-            {
+            WM_LBUTTONDOWN if contains(l.mute, x, y) => {
                 self.toggle_mute();
-                true
+                Action::Redraw
             }
             WM_LBUTTONDOWN if (y - ty).abs() <= 14.0 && (tl - 10.0..=tr + 10.0).contains(&x) => {
                 self.dragging.set(true);
                 self.set_volume(slider_value(x, tl, tr));
-                true
+                Action::Redraw
+            }
+            WM_LBUTTONDOWN if l.wifi.is_some_and(|r| contains(r, x, y)) => {
+                self.radios.toggle(Which::Wifi);
+                Action::None // redrawn when the worker reports the new state
+            }
+            WM_LBUTTONDOWN if l.bluetooth.is_some_and(|r| contains(r, x, y)) => {
+                self.radios.toggle(Which::Bluetooth);
+                Action::None
+            }
+            WM_LBUTTONDOWN if l.settings.is_some_and(|r| contains(r, x, y)) => {
+                open_uri(w!("ms-settings:"));
+                Action::Close
             }
             WM_MOUSEMOVE if self.dragging.get() => {
                 self.set_volume(slider_value(x, tl, tr));
-                true
+                Action::Redraw
             }
             WM_LBUTTONUP if self.dragging.get() => {
                 self.dragging.set(false);
-                true
+                Action::Redraw
             }
-            _ => false,
+            _ => Action::None,
         }
     }
 
@@ -341,10 +547,20 @@ impl PanelData {
             v if v == VK_RIGHT.0 || v == VK_UP.0 => self.set_volume(level + 0.02),
             v if v == VK_LEFT.0 || v == VK_DOWN.0 => self.set_volume(level - 0.02),
             0x4D /* M */ => self.toggle_mute(),
+            0x57 /* W */ if self.kind == PanelKind::Control => self.radios.toggle(Which::Wifi),
+            0x42 /* B */ if self.kind == PanelKind::Control => {
+                self.radios.toggle(Which::Bluetooth)
+            }
             _ => return false,
         }
         true
     }
+}
+
+/// Open a Windows shell URI (Settings pages).
+fn open_uri(uri: PCWSTR) {
+    // SAFETY: static wide strings; no owner window needed.
+    let _ = unsafe { ShellExecuteW(None, w!("open"), uri, None, None, SW_SHOWNORMAL) };
 }
 
 /// Register the panel window class once per process.
@@ -365,6 +581,18 @@ pub fn register_class(hinst: windows::Win32::Foundation::HINSTANCE) -> Result<()
     Ok(())
 }
 
+/// Everything a panel needs from the bar process.
+pub struct PanelDeps {
+    /// Shared graphics devices.
+    pub gfx: Rc<Gfx>,
+    /// Default output endpoint, if any.
+    pub endpoint: Option<IAudioEndpointVolume>,
+    /// Radio worker.
+    pub radios: Rc<Radios>,
+    /// UI thread for close requests.
+    pub owner_thread: u32,
+}
+
 /// An open panel. Dropping it destroys the window.
 pub struct Panel {
     hwnd: HWND,
@@ -375,31 +603,26 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Open `kind` under `anchor` (screen px) on a monitor with the given
-    /// horizontal bounds and DPI.
-    #[allow(clippy::too_many_arguments)]
+    /// Open `kind` under `anchor` (screen px) on a monitor with horizontal
+    /// bounds `monitor` and the given DPI.
     pub fn open(
-        gfx: Rc<Gfx>,
+        deps: PanelDeps,
         kind: PanelKind,
         anchor: (i32, i32),
         monitor: (i32, i32),
         dpi: u32,
         mode: Mode,
-        endpoint: Option<IAudioEndpointVolume>,
-        owner_thread: u32,
     ) -> Result<Self> {
         let s = dpi as f32 / 96.0;
-        let size = (
-            (VOLUME_SIZE.0 * s).round() as i32,
-            (VOLUME_SIZE.1 * s).round() as i32,
-        );
+        let (w, h) = kind.size();
+        let size = ((w * s).round() as i32, (h * s).round() as i32);
         let (x, y) = place(anchor, size, monitor.0, monitor.1, (8.0 * s).round() as i32);
         // SAFETY: class registered; valid arguments; no create params.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS_NAME,
-                w!("Volume"),
+                kind.title(),
                 WS_POPUP,
                 x,
                 y,
@@ -430,9 +653,9 @@ impl Panel {
         }
         // SAFETY: valid device/window; non-zero surface size.
         let (target, surface) = unsafe {
-            let target = gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = gfx.dcomp.CreateVisual()?;
-            let surface = gfx.dcomp.CreateSurface(
+            let target = deps.gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = deps.gfx.dcomp.CreateVisual()?;
+            let surface = deps.gfx.dcomp.CreateSurface(
                 size.0 as u32,
                 size.1 as u32,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -443,14 +666,15 @@ impl Panel {
             (target, surface)
         };
         let data = Box::into_raw(Box::new(PanelData {
-            gfx,
+            kind,
+            gfx: deps.gfx,
             surface,
-            size_px: (size.0 as u32, size.1 as u32),
             dpi,
             colors: colors(mode, system_accent()),
-            endpoint,
+            endpoint: deps.endpoint,
+            radios: deps.radios,
             dragging: Cell::new(false),
-            owner_thread,
+            owner_thread: deps.owner_thread,
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
         unsafe {
@@ -468,7 +692,7 @@ impl Panel {
         })
     }
 
-    /// Redraw after an external change (e.g. volume changed elsewhere).
+    /// Redraw after an external change (volume, radios, battery).
     pub fn refresh(&self) {
         // SAFETY: `data` is valid while the panel lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
@@ -520,18 +744,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let s = d.scale();
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
-            if d.pointer(msg, x, y) {
-                // SAFETY: capture keeps drag events while the pointer leaves the panel.
-                unsafe {
-                    if msg == WM_LBUTTONDOWN && d.dragging.get() {
-                        SetCapture(hwnd);
-                    } else if msg == WM_LBUTTONUP {
-                        let _ = ReleaseCapture();
+            match d.pointer(msg, x, y) {
+                Action::Redraw => {
+                    // SAFETY: capture keeps drag events while the pointer leaves the panel.
+                    unsafe {
+                        if msg == WM_LBUTTONDOWN && d.dragging.get() {
+                            SetCapture(hwnd);
+                        } else if msg == WM_LBUTTONUP {
+                            let _ = ReleaseCapture();
+                        }
                     }
+                    let _ = d.draw();
                 }
-                let _ = d.draw();
+                Action::Close => close(),
+                Action::None => {}
             }
-            let _ = d.size_px;
             LRESULT(0)
         }
         // SAFETY: default handling for everything else.
@@ -553,11 +780,55 @@ mod tests {
 
     #[test]
     fn placement_centres_and_clamps_to_monitor() {
-        // Centred under the anchor.
         assert_eq!(place((1000, 38), (400, 140), 0, 2560, 10), (800, 48));
-        // Near the right edge: pushed left to keep the margin.
         assert_eq!(place((2550, 38), (400, 140), 0, 2560, 10), (2150, 48));
-        // Second monitor on the left with negative coordinates.
         assert_eq!(place((-1900, 38), (400, 140), -1920, 0, 10), (-1910, 48));
+    }
+
+    #[test]
+    fn control_layout_regions_fit_and_do_not_overlap() {
+        let (w, h) = PanelKind::Control.size();
+        let l = layout(PanelKind::Control);
+        let (wifi, bt, set) = (
+            l.wifi.expect("wifi"),
+            l.bluetooth.expect("bt"),
+            l.settings.expect("settings"),
+        );
+        for r in [wifi, bt, set, l.mute] {
+            assert!(
+                r.0 >= 0.0 && r.1 >= 0.0 && r.2 <= w && r.3 <= h,
+                "{r:?} outside {w}x{h}"
+            );
+        }
+        assert!(wifi.2 <= bt.0, "tiles overlap");
+        assert!(l.mute.1 >= wifi.3, "volume row overlaps tiles");
+        assert!(set.1 >= l.mute.3, "footer overlaps volume row");
+        assert!(h <= 160.0, "compact: {h}");
+    }
+
+    #[test]
+    fn text_on_accent_follows_accent_brightness() {
+        assert_eq!(
+            on_accent(rgba(0x0078D4, 1.0)).r,
+            1.0,
+            "default blue -> white"
+        );
+        assert_eq!(
+            on_accent(rgba(0x99EBFF, 1.0)).r,
+            0.0,
+            "light accent -> black"
+        );
+        assert_eq!(
+            on_accent(rgba(0x4C5A6B, 1.0)).r,
+            1.0,
+            "dark grey-blue -> white"
+        );
+    }
+
+    #[test]
+    fn volume_panel_is_a_single_compact_row() {
+        let l = layout(PanelKind::Volume);
+        assert!(l.wifi.is_none() && l.settings.is_none());
+        assert_eq!(PanelKind::Volume.size(), (272.0, 52.0));
     }
 }

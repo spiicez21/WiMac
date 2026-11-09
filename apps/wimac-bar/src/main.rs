@@ -18,6 +18,8 @@ mod gfx;
 #[cfg(windows)]
 mod panel;
 #[cfg(windows)]
+mod radios;
+#[cfg(windows)]
 mod status;
 #[cfg(windows)]
 mod theme;
@@ -57,7 +59,8 @@ mod app {
 
     use crate::bar::{self, Bar, WM_APP_REBUILD, WM_APP_REDRAW};
     use crate::gfx::Gfx;
-    use crate::panel::{Panel, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
+    use crate::panel::{Panel, PanelDeps, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
+    use crate::radios::Radios;
     use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
     use std::rc::Rc;
@@ -153,6 +156,7 @@ mod app {
         // SAFETY: no preconditions.
         let ui_thread = unsafe { GetCurrentThreadId() };
         let sources = StatusSources::start(ui_thread);
+        let radios = Rc::new(Radios::start(ui_thread));
         let gfx = Rc::new(Gfx::new()?);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
@@ -174,7 +178,12 @@ mod app {
             .map(|s| unsafe { SetTimer(None, 0, s.saturating_mul(1000), None) })
             .unwrap_or(0);
 
-        if args.open_panel.as_deref() == Some("volume")
+        let startup_panel = match args.open_panel.as_deref() {
+            Some("volume") => Some(PanelKind::Volume),
+            Some("control") => Some(PanelKind::Control),
+            _ => None,
+        };
+        if let Some(kind) = startup_panel
             && let Ok(ds) = Win32DisplayProvider.displays()
         {
             let d = &ds[0];
@@ -185,7 +194,7 @@ mod app {
                 windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                     ui_thread,
                     WM_APP_OPEN_PANEL,
-                    windows::Win32::Foundation::WPARAM(PanelKind::Volume as usize),
+                    windows::Win32::Foundation::WPARAM(kind as usize),
                     windows::Win32::Foundation::LPARAM(ax | (ay << 16)),
                 )
             };
@@ -208,6 +217,9 @@ mod app {
                     WM_TIMER if exit_timer != 0 && msg.wParam.0 == exit_timer => break,
                     WM_APP_REDRAW | WM_APP_STATUS => {
                         draw_all(&gfx, &bars, &sources)?;
+                        // Network changes may change the network name; the radio
+                        // worker only posts back if something actually changed.
+                        radios.refresh();
                         if let Some(p) = &panel {
                             p.refresh();
                         }
@@ -240,14 +252,17 @@ mod app {
                         );
                         panel = None;
                         match Panel::open(
-                            gfx.clone(),
+                            PanelDeps {
+                                gfx: gfx.clone(),
+                                endpoint: sources.endpoint(),
+                                radios: radios.clone(),
+                                owner_thread: ui_thread,
+                            },
                             kind,
                             (ax, ay),
                             (d.bounds.left, d.bounds.right),
                             d.dpi,
                             mode,
-                            sources.endpoint(),
-                            ui_thread,
                         ) {
                             Ok(p) => panel = Some(p),
                             Err(e) => eprintln!("wimac-bar: panel failed: {e}"),
