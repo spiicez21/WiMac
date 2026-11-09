@@ -47,9 +47,14 @@ pub const WM_APP_OPEN_PANEL: u32 = WM_APP + 5;
 pub const WM_APP_CLOSE_PANEL: u32 = WM_APP + 6;
 const CLASS_NAME: PCWSTR = w!("WiMacPanel");
 
-/// Width and height of the volume panel in DIPs.
-const VOLUME_SIZE: (f32, f32) = (320.0, 112.0);
-const PAD: f32 = 16.0;
+/// Width and height of the volume panel in DIPs: one compact row.
+const VOLUME_SIZE: (f32, f32) = (272.0, 52.0);
+/// Panel padding (compact Fluent flyout rhythm).
+const PAD: f32 = 12.0;
+/// Square icon button size.
+const BUTTON: f32 = 32.0;
+/// Width reserved for the percentage label at the right.
+const VALUE_W: f32 = 36.0;
 
 /// Which panel to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +185,11 @@ impl PanelData {
     /// Slider track in DIPs: (left, right, centre y).
     fn track(&self) -> (f32, f32, f32) {
         let (w, _) = VOLUME_SIZE;
-        (PAD + 40.0 + 12.0, w - PAD - 10.0, 76.0)
+        (
+            PAD + BUTTON + 14.0,
+            w - PAD - VALUE_W - 6.0,
+            VOLUME_SIZE.1 / 2.0,
+        )
     }
 
     fn volume(&self) -> (f32, bool) {
@@ -224,7 +233,6 @@ impl PanelData {
         let s = self.scale();
         let (w, h) = VOLUME_SIZE;
         let (level, muted) = self.volume();
-        let (title, _, title_h) = g.layout("Volume", &g.label)?;
         let pct = format!("{}%", (level * 100.0).round() as u32);
         let (pct_l, pct_w, pct_h) = g.layout(&pct, &g.regular)?;
         let icon = status::volume_glyph(level, muted).to_string();
@@ -265,29 +273,21 @@ impl PanelData {
                 None,
             );
 
-            // Header: "Volume" and percentage.
-            dc.DrawTextLayout(
-                at(PAD, 26.0 - title_h / 2.0),
-                &title,
-                &b(&c.text)?,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-            dc.DrawTextLayout(
-                at(w - PAD - pct_w, 26.0 - pct_h / 2.0),
-                &pct_l,
-                &b(&c.text_secondary)?,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-
-            // Mute button: 40x32 Fluent subtle button.
+            // Row: [mute button] [slider] [percentage]
             dc.FillRoundedRectangle(
-                &rr(PAD, ty - 16.0, PAD + 40.0, ty + 16.0, 4.0),
+                &rr(PAD, ty - BUTTON / 2.0, PAD + BUTTON, ty + BUTTON / 2.0, 4.0),
                 &b(&c.control_fill)?,
             );
             dc.DrawTextLayout(
-                at(PAD + 20.0 - icon_w / 2.0, ty - icon_h / 2.0),
+                at(PAD + BUTTON / 2.0 - icon_w / 2.0, ty - icon_h / 2.0),
                 &icon_l,
                 &b(&c.text)?,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            dc.DrawTextLayout(
+                at(w - PAD - pct_w, ty - pct_h / 2.0),
+                &pct_l,
+                &b(&c.text_secondary)?,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
 
@@ -312,7 +312,9 @@ impl PanelData {
     fn pointer(&self, msg: u32, x: f32, y: f32) -> bool {
         let (tl, tr, ty) = self.track();
         match msg {
-            WM_LBUTTONDOWN if (y - ty).abs() <= 16.0 && (PAD..=PAD + 40.0).contains(&x) => {
+            WM_LBUTTONDOWN
+                if (y - ty).abs() <= BUTTON / 2.0 && (PAD..=PAD + BUTTON).contains(&x) =>
+            {
                 self.toggle_mute();
                 true
             }
