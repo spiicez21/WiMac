@@ -12,6 +12,8 @@ mod appbar;
 #[cfg(windows)]
 mod bar;
 #[cfg(windows)]
+mod bluetooth;
+#[cfg(windows)]
 mod clock;
 #[cfg(windows)]
 mod gfx;
@@ -184,7 +186,7 @@ mod app {
         let startup_panel = match args.open_panel.as_deref() {
             Some("volume") => Some(PanelKind::Volume),
             Some("control") => Some(PanelKind::Control),
-            Some("wifi") => Some(PanelKind::Control),
+            Some("wifi" | "bluetooth") => Some(PanelKind::Control),
             _ => None,
         };
         if let Some(kind) = startup_panel
@@ -270,8 +272,10 @@ mod app {
                             mode,
                         ) {
                             Ok(p) => {
-                                if args.open_panel.as_deref() == Some("wifi") {
-                                    p.show_wifi();
+                                match args.open_panel.as_deref() {
+                                    Some("wifi") => p.show_wifi(),
+                                    Some("bluetooth") => p.show_bluetooth(),
+                                    _ => {}
                                 }
                                 panel = Some(p);
                             }

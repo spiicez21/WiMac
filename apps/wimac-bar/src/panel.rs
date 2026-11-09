@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::bluetooth;
 use crate::gfx::Gfx;
 use crate::radios::{Radios, Which};
 use crate::status;
@@ -92,6 +93,7 @@ const MAX_ROWS: usize = 7;
 enum Page {
     Main,
     Wifi,
+    Bluetooth,
 }
 
 /// Pure: Wi-Fi page height in DIPs for `rows` list entries (min 1 message row).
@@ -256,6 +258,15 @@ pub fn place(
 /// A rectangle in DIPs: `(left, top, right, bottom)`.
 type Rect = (f32, f32, f32, f32);
 
+/// One row on a list page.
+struct ListRow {
+    glyph: char,
+    lock: bool,
+    name: String,
+    right: Option<&'static str>,
+    highlight: bool,
+}
+
 /// Clickable regions in DIPs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
@@ -266,7 +277,9 @@ struct Layout {
     /// Wi-Fi and Bluetooth tiles (Control Center only).
     wifi: Option<(f32, f32, f32, f32)>,
     /// Chevron part of the Wi-Fi tile that opens the Wi-Fi page.
-    wifi_more: Option<(f32, f32, f32, f32)>,
+    wifi_more: Option<Rect>,
+    /// Chevron part of the Bluetooth tile.
+    bt_more: Option<Rect>,
     bluetooth: Option<(f32, f32, f32, f32)>,
     /// Settings button (Control Center only).
     settings: Option<(f32, f32, f32, f32)>,
@@ -289,6 +302,7 @@ fn layout(kind: PanelKind) -> Layout {
                 track,
                 wifi: None,
                 wifi_more: None,
+                bt_more: None,
                 bluetooth: None,
                 settings: None,
             }
@@ -304,6 +318,7 @@ fn layout(kind: PanelKind) -> Layout {
                 track,
                 wifi: Some((PAD, top, PAD + tile_w, bottom)),
                 wifi_more: Some((PAD + tile_w - 32.0, top, PAD + tile_w, bottom)),
+                bt_more: Some((w - PAD - 32.0, top, w - PAD, bottom)),
                 bluetooth: Some((PAD + tile_w + 8.0, top, w - PAD, bottom)),
                 settings: Some((w - PAD - 28.0, footer_y - 14.0, w - PAD, footer_y + 14.0)),
             }
@@ -384,7 +399,7 @@ impl PanelData {
     fn draw(&self) -> Result<()> {
         match self.page.get() {
             Page::Main => self.draw_main(),
-            Page::Wifi => self.draw_wifi(),
+            Page::Wifi | Page::Bluetooth => self.draw_list(),
         }
     }
 
@@ -392,19 +407,16 @@ impl PanelData {
     fn size(&self) -> (f32, f32) {
         match self.page.get() {
             Page::Main => self.kind.size(),
-            Page::Wifi => {
-                let rows = match &*self.wifi_list.borrow() {
-                    WifiList::Networks(n) => n.len(),
-                    _ => 1,
-                };
-                (self.kind.size().0, wifi_page_height(rows))
-            }
+            Page::Wifi | Page::Bluetooth => (self.kind.size().0, wifi_page_height(self.list_len())),
         }
     }
 
     /// Switch page, resizing the window and its surface to fit.
     fn show_page(&self, page: Page) {
         self.page.set(page);
+        if page == Page::Bluetooth {
+            self.radios.refresh();
+        }
         if page == Page::Wifi {
             self.wifi.scan();
             *self.wifi_list.borrow_mut() = self.wifi.list();
@@ -546,10 +558,13 @@ impl PanelData {
                 );
                 draw(&sl, r.0 + 40.0, mid + sh * 0.0 - 1.0, &fg2);
                 dc.PopAxisAlignedClip();
-                if glyph == GLYPH_WIFI
-                    && let Some(m) = l.wifi_more
-                {
-                    // Split tile: soft hairline divider, then a chevron to the Wi-Fi page.
+                let more = if glyph == GLYPH_WIFI {
+                    l.wifi_more
+                } else {
+                    l.bt_more
+                };
+                if let Some(m) = more {
+                    // Split tile: soft hairline divider, then a chevron to the sub-page.
                     fg2.SetOpacity(0.35);
                     dc.FillRectangle(
                         &D2D_RECT_F {
@@ -617,8 +632,8 @@ impl PanelData {
 
     /// Handle pointer input in DIPs.
     fn pointer(&self, msg: u32, x: f32, y: f32) -> Action {
-        if self.page.get() == Page::Wifi {
-            return self.pointer_wifi(msg, x, y);
+        if self.page.get() != Page::Main {
+            return self.pointer_list(msg, x, y);
         }
         let l = layout(self.kind);
         let (tl, tr, ty) = l.track;
@@ -640,6 +655,10 @@ impl PanelData {
                 self.radios.toggle(Which::Wifi);
                 Action::None // redrawn when the worker reports the new state
             }
+            WM_LBUTTONDOWN if l.bt_more.is_some_and(|r| contains(r, x, y)) => {
+                self.show_page(Page::Bluetooth);
+                Action::None
+            }
             WM_LBUTTONDOWN if l.bluetooth.is_some_and(|r| contains(r, x, y)) => {
                 self.radios.toggle(Which::Bluetooth);
                 Action::None
@@ -660,14 +679,59 @@ impl PanelData {
         }
     }
 
-    /// Wi-Fi page list rows in DIPs.
-    fn wifi_rows(&self) -> Vec<(f32, f32, f32, f32)> {
+    /// Rows for the current list page, or a single message to show instead.
+    fn list_items(&self) -> std::result::Result<Vec<ListRow>, &'static str> {
+        let radios = self.radios.snapshot();
+        match self.page.get() {
+            Page::Wifi => {
+                if radios.wifi != Some(true) {
+                    return Err("Wi-Fi is off");
+                }
+                match &*self.wifi_list.borrow() {
+                    WifiList::NoAdapter => Err("No Wi-Fi adapter"),
+                    WifiList::LocationDenied => Err("Allow location access to see networks"),
+                    WifiList::Networks(n) if n.is_empty() => Err("Searching for networks…"),
+                    WifiList::Networks(n) => Ok(n
+                        .iter()
+                        .map(|n| ListRow {
+                            glyph: GLYPH_WIFI_BARS[wifi::bars(n.signal) - 1],
+                            lock: n.secured,
+                            name: n.ssid.clone(),
+                            right: n.connected.then_some("Connected"),
+                            highlight: n.connected,
+                        })
+                        .collect()),
+                }
+            }
+            Page::Bluetooth => match radios.bluetooth {
+                None => Err("No Bluetooth adapter"),
+                Some(false) => Err("Bluetooth is off"),
+                Some(true) if radios.bluetooth_devices.is_empty() => Err("No paired devices"),
+                Some(true) => Ok(radios
+                    .bluetooth_devices
+                    .iter()
+                    .map(|d| ListRow {
+                        glyph: bluetooth::glyph(d.kind),
+                        lock: false,
+                        name: d.name.clone(),
+                        right: d.connected.then_some("Connected"),
+                        highlight: d.connected,
+                    })
+                    .collect()),
+            },
+            Page::Main => Ok(Vec::new()),
+        }
+    }
+
+    /// Number of list rows the page needs (a message takes one).
+    fn list_len(&self) -> usize {
+        self.list_items().map(|v| v.len()).unwrap_or(1)
+    }
+
+    /// List page row rectangles in DIPs.
+    fn list_rows(&self) -> Vec<Rect> {
         let (w, _) = self.size();
-        let n = match &*self.wifi_list.borrow() {
-            WifiList::Networks(n) => n.len().clamp(1, MAX_ROWS),
-            _ => 1,
-        };
-        (0..n)
+        (0..self.list_len().clamp(1, MAX_ROWS))
             .map(|i| {
                 let top = HEADER_H + LIST_ROW_H * i as f32;
                 (4.0, top, w - 4.0, top + LIST_ROW_H)
@@ -676,7 +740,7 @@ impl PanelData {
     }
 
     /// Header controls: back button and the on/off switch.
-    fn wifi_header(&self) -> (Rect, Rect) {
+    fn list_header(&self) -> (Rect, Rect) {
         let (w, _) = self.size();
         let y = HEADER_H / 2.0;
         (
@@ -685,16 +749,28 @@ impl PanelData {
         )
     }
 
-    fn draw_wifi(&self) -> Result<()> {
+    /// Title, switch state and footer link text for the current list page.
+    fn list_meta(&self) -> (&'static str, bool, &'static str) {
+        let r = self.radios.snapshot();
+        match self.page.get() {
+            Page::Bluetooth => (
+                "Bluetooth",
+                r.bluetooth == Some(true),
+                "More Bluetooth settings",
+            ),
+            _ => ("Wi-Fi", r.wifi == Some(true), "More Wi-Fi settings"),
+        }
+    }
+
+    fn draw_list(&self) -> Result<()> {
         let c = &self.colors;
         let g = &self.gfx;
         let s = self.scale();
         let (w, h) = self.size();
-        let list = self.wifi_list.borrow().clone();
-        let radios = self.radios.snapshot();
-        let wifi_on = radios.wifi == Some(true);
-        let (back, switch) = self.wifi_header();
-        let rows = self.wifi_rows();
+        let (title, on, footer) = self.list_meta();
+        let items = self.list_items();
+        let (back, switch) = self.list_header();
+        let rows = self.list_rows();
         let text = |t: &str| g.layout(t, &g.regular);
         let icon = |ch: char| g.layout(&ch.to_string(), &g.icons);
 
@@ -709,7 +785,7 @@ impl PanelData {
             ));
             dc.Clear(Some(&D2D1_COLOR_F::default()));
             let b = |col: &D2D1_COLOR_F| dc.CreateSolidColorBrush(col, None);
-            let rr = |r: (f32, f32, f32, f32), rad: f32| D2D1_ROUNDED_RECT {
+            let rr = |r: Rect, rad: f32| D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: r.0,
                     top: r.1,
@@ -742,14 +818,10 @@ impl PanelData {
                 hy - bh / 2.0,
                 &text_b,
             );
-            let (tl, _, th) = g.layout("Wi-Fi", &g.label)?;
+            let (tl, _, th) = g.layout(title, &g.label)?;
             draw(&tl, back.2 + 8.0, hy - th / 2.0, &text_b);
-            let knob_x = if wifi_on {
-                switch.2 - 10.0
-            } else {
-                switch.0 + 10.0
-            };
-            if wifi_on {
+            let knob_x = if on { switch.2 - 10.0 } else { switch.0 + 10.0 };
+            if on {
                 dc.FillRoundedRectangle(&rr(switch, 10.0), &b(&c.accent)?);
             } else {
                 dc.DrawRoundedRectangle(&rr(switch, 10.0), &sec_b, 1.0, None);
@@ -759,7 +831,7 @@ impl PanelData {
                 radiusX: 6.0,
                 radiusY: 6.0,
             };
-            let knob_b = if wifi_on {
+            let knob_b = if on {
                 b(&c.text_on_accent)?
             } else {
                 sec_b.clone()
@@ -775,51 +847,46 @@ impl PanelData {
                 &stroke_b,
             );
 
-            // Network list, or one message row.
-            let message = match (&list, wifi_on) {
-                (_, false) => Some("Wi-Fi is off"),
-                (WifiList::NoAdapter, _) => Some("No Wi-Fi adapter"),
-                (WifiList::LocationDenied, _) => Some("Allow location access to see networks"),
-                (WifiList::Networks(n), _) if n.is_empty() => Some("Searching for networks…"),
-                _ => None,
-            };
-            if let Some(m) = message {
-                let (ml, _, mh) = text(m)?;
-                draw(&ml, PAD, rows[0].1 + LIST_ROW_H / 2.0 - mh / 2.0, &sec_b);
-            } else if let WifiList::Networks(nets) = &list {
-                for (n, r) in nets.iter().zip(rows.iter()) {
-                    let mid = (r.1 + r.3) / 2.0;
-                    if n.connected {
-                        dc.FillRoundedRectangle(&rr(*r, 4.0), &b(&c.control_fill)?);
-                    }
-                    let (gl, gw, gh) = icon(GLYPH_WIFI_BARS[wifi::bars(n.signal) - 1])?;
-                    draw(&gl, PAD + (16.0 - gw) / 2.0, mid - gh / 2.0, &text_b);
-                    let mut x = PAD + 28.0;
-                    if n.secured {
-                        let (ll, _, lh) = icon(GLYPH_LOCK)?;
-                        draw(&ll, x, mid - lh / 2.0, &sec_b);
-                        x += 18.0;
-                    }
-                    dc.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: x,
-                            top: r.1,
-                            right: w - PAD - 72.0,
-                            bottom: r.3,
-                        },
-                        Default::default(),
-                    );
-                    let (nl, _, nh) = text(&n.ssid)?;
-                    draw(&nl, x, mid - nh / 2.0, &text_b);
-                    dc.PopAxisAlignedClip();
-                    if n.connected {
-                        let (cl, cw, ch) = text("Connected")?;
-                        draw(&cl, w - PAD - cw, mid - ch / 2.0, &sec_b);
+            match &items {
+                Err(m) => {
+                    let (ml, _, mh) = text(m)?;
+                    draw(&ml, PAD, rows[0].1 + LIST_ROW_H / 2.0 - mh / 2.0, &sec_b);
+                }
+                Ok(list) => {
+                    for (it, r) in list.iter().zip(rows.iter()) {
+                        let mid = (r.1 + r.3) / 2.0;
+                        if it.highlight {
+                            dc.FillRoundedRectangle(&rr(*r, 4.0), &b(&c.control_fill)?);
+                        }
+                        let (gl, gw, gh) = icon(it.glyph)?;
+                        draw(&gl, PAD + (16.0 - gw) / 2.0, mid - gh / 2.0, &text_b);
+                        let mut x = PAD + 28.0;
+                        if it.lock {
+                            let (ll, _, lh) = icon(GLYPH_LOCK)?;
+                            draw(&ll, x, mid - lh / 2.0, &sec_b);
+                            x += 18.0;
+                        }
+                        dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: r.1,
+                                right: w - PAD - 76.0,
+                                bottom: r.3,
+                            },
+                            Default::default(),
+                        );
+                        let (nl, _, nh) = text(&it.name)?;
+                        draw(&nl, x, mid - nh / 2.0, &text_b);
+                        dc.PopAxisAlignedClip();
+                        if let Some(right) = it.right {
+                            let (cl, cw, ch) = text(right)?;
+                            draw(&cl, w - PAD - cw, mid - ch / 2.0, &sec_b);
+                        }
                     }
                 }
             }
 
-            // Footer link.
+            // Footer link (secondary text: user accents can be too dim to read).
             let top = h - FOOTER_H;
             dc.FillRectangle(
                 &D2D_RECT_F {
@@ -830,20 +897,20 @@ impl PanelData {
                 },
                 &stroke_b,
             );
-            let (fl, _, fh) = text("More Wi-Fi settings")?;
-            // Secondary text, not the accent: user accents can be too dim to read.
+            let (fl, _, fh) = text(footer)?;
             draw(&fl, PAD, top + FOOTER_H / 2.0 - fh / 2.0, &sec_b);
             self.surface.borrow().EndDraw()?;
         }
         self.gfx.commit()
     }
 
-    fn pointer_wifi(&self, msg: u32, x: f32, y: f32) -> Action {
+    fn pointer_list(&self, msg: u32, x: f32, y: f32) -> Action {
         if msg != WM_LBUTTONDOWN {
             return Action::None;
         }
+        let page = self.page.get();
         let (_, h) = self.size();
-        let (back, switch) = self.wifi_header();
+        let (back, switch) = self.list_header();
         if contains(back, x, y) {
             self.show_page(Page::Main);
             return Action::None;
@@ -855,22 +922,40 @@ impl PanelData {
             switch.3 + 8.0,
         );
         if contains(switch_hit, x, y) {
-            self.radios.toggle(Which::Wifi);
+            self.radios.toggle(if page == Page::Bluetooth {
+                Which::Bluetooth
+            } else {
+                Which::Wifi
+            });
             return Action::None;
         }
         if y >= h - FOOTER_H {
-            open_uri(w!("ms-settings:network-wifi"));
+            open_uri(if page == Page::Bluetooth {
+                w!("ms-settings:bluetooth")
+            } else {
+                w!("ms-settings:network-wifi")
+            });
             return Action::Close;
         }
+        let Some(row) = self.list_rows().iter().position(|r| contains(*r, x, y)) else {
+            return Action::None;
+        };
+        if page == Page::Bluetooth {
+            // Connecting audio/input devices is handled by Windows.
+            if self.list_items().is_ok() {
+                open_uri(w!("ms-settings:bluetooth"));
+                return Action::Close;
+            }
+            return Action::None;
+        }
         let list = self.wifi_list.borrow().clone();
-        let row = self.wifi_rows().iter().position(|r| contains(*r, x, y));
-        match (list, row) {
-            (WifiList::LocationDenied, Some(0)) => {
+        match list {
+            WifiList::LocationDenied if row == 0 => {
                 open_uri(w!("ms-settings:privacy-location"));
                 Action::Close
             }
-            (WifiList::Networks(nets), Some(i)) if i < nets.len() => {
-                let n = &nets[i];
+            WifiList::Networks(nets) if row < nets.len() => {
+                let n = &nets[row];
                 if n.connected {
                     self.wifi.disconnect();
                     Action::None
@@ -1054,10 +1139,23 @@ impl Panel {
         }
     }
 
+    /// Switch to the Bluetooth page (tests and screenshots).
+    pub fn show_bluetooth(&self) {
+        // SAFETY: `data` is valid while the panel lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.show_page(Page::Bluetooth);
+        }
+    }
+
     /// Redraw after an external change (volume, radios, battery).
     pub fn refresh(&self) {
         // SAFETY: `data` is valid while the panel lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
+            if d.page.get() == Page::Bluetooth {
+                // Device count may change: re-fit the page (no scan involved).
+                d.show_page(Page::Bluetooth);
+                return;
+            }
             if d.page.get() == Page::Wifi {
                 let list = d.wifi.list();
                 let changed = *d.wifi_list.borrow() != list;
@@ -1205,10 +1303,14 @@ mod tests {
     }
 
     #[test]
-    fn wifi_chevron_is_inside_the_tile() {
+    fn chevrons_are_inside_their_tiles() {
         let l = layout(PanelKind::Control);
-        let (t, m) = (l.wifi.expect("tile"), l.wifi_more.expect("chevron"));
-        assert!(m.0 > t.0 && m.2 == t.2 && m.1 == t.1 && m.3 == t.3);
+        for (t, m) in [
+            (l.wifi.expect("tile"), l.wifi_more.expect("chevron")),
+            (l.bluetooth.expect("tile"), l.bt_more.expect("chevron")),
+        ] {
+            assert!(m.0 > t.0 && m.2 == t.2 && m.1 == t.1 && m.3 == t.3);
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 use windows_core::IInspectable;
 
+use crate::bluetooth::{BtDevice, Watch};
 use crate::status::WM_APP_STATUS;
 
 /// What the Control Center shows. `None` = the device has no such radio.
@@ -29,6 +30,8 @@ pub struct RadioSnapshot {
     pub bluetooth: Option<bool>,
     /// Name of the network providing internet access, if any.
     pub network_name: Option<String>,
+    /// Paired Bluetooth devices (empty while Bluetooth is off).
+    pub bluetooth_devices: Vec<BtDevice>,
 }
 
 /// Which radio to toggle.
@@ -102,7 +105,7 @@ fn find(radios: &[Radio], kind: RadioKind) -> Option<&Radio> {
     radios.iter().find(|r| r.Kind().ok() == Some(kind))
 }
 
-fn read(radios: &[Radio]) -> RadioSnapshot {
+fn read(radios: &[Radio], bt: Vec<BtDevice>) -> RadioSnapshot {
     let on = |k| {
         find(radios, k)
             .and_then(|r| r.State().ok())
@@ -117,6 +120,7 @@ fn read(radios: &[Radio]) -> RadioSnapshot {
         wifi: on(RadioKind::WiFi),
         bluetooth: on(RadioKind::Bluetooth),
         network_name,
+        bluetooth_devices: bt,
     }
 }
 
@@ -147,6 +151,17 @@ fn worker(
         })
         .collect();
 
+    // Paired devices and their connection subscriptions.
+    let mut watch = Watch::default();
+    let bt_tx = std::sync::Mutex::new(tx.clone());
+    let on_bt_change = std::sync::Arc::new(move || {
+        let _ = bt_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(Command::Refresh);
+    });
+    let on_bt_change = move || on_bt_change();
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Command::Stop => break,
@@ -168,7 +183,15 @@ fn worker(
             }
             Command::Refresh => {}
         }
-        let snap = read(&radios);
+        let bt_on = find(&radios, RadioKind::Bluetooth).and_then(|r| r.State().ok())
+            == Some(RadioState::On);
+        let devices = if bt_on {
+            watch.refresh(&on_bt_change)
+        } else {
+            watch.clear();
+            Vec::new()
+        };
+        let snap = read(&radios, devices);
         let changed = {
             let mut cur = state.lock().unwrap_or_else(|p| p.into_inner());
             let changed = *cur != snap;
@@ -182,6 +205,7 @@ fn worker(
     for (r, t) in tokens {
         let _ = r.RemoveStateChanged(t);
     }
+    drop(watch);
     drop(radios);
     // SAFETY: balances CoInitializeEx above; all WinRT objects are dropped.
     unsafe { CoUninitialize() };

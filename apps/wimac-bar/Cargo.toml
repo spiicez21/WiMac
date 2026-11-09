@@ -16,6 +16,8 @@ windows-numerics = "0.3"
 windows-future = "0.3"
 windows-collections = "0.3"
 windows = { workspace = true, features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
