@@ -259,7 +259,7 @@ fn friendly_name(dev: &IMMDevice) -> Option<String> {
 
 /// The executable's `FileDescription` (e.g. "Microsoft Edge"), as Windows
 /// shows in its own volume mixer. `None` if the file has no version resource.
-fn file_description(path: &str) -> Option<String> {
+pub fn file_description(path: &str) -> Option<String> {
     let wide = windows_core::HSTRING::from(path);
     // SAFETY: `data` is sized by GetFileVersionInfoSizeW; VerQueryValueW returns
     // pointers into `data`, which outlives every use below; lengths are checked.

@@ -441,6 +441,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             return LRESULT(0);
         }
+        // A full-screen app opened or closed (ABN_FULLSCREENAPP = 2): tell the
+        // UI thread so the dock can get out of the way.
+        (WM_APP_APPBAR, Some(d)) if wparam.0 == 2 => {
+            // SAFETY: posting a plain message to our own UI thread.
+            let _ = unsafe {
+                PostThreadMessageW(
+                    d.owner_thread,
+                    crate::dock::WM_APP_FULLSCREEN,
+                    WPARAM(0),
+                    lparam,
+                )
+            };
+            return LRESULT(0);
+        }
         // Another app bar or the taskbar moved (ABN_POSCHANGED = 1): re-place.
         // Only move if the allowed strip really changed: SETPOS itself notifies
         // every app bar (us included), so reacting unconditionally would loop.

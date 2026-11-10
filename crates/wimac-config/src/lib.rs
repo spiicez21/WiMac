@@ -27,6 +27,8 @@ pub struct Config {
     pub appearance: Appearance,
     /// Logging.
     pub log: Log,
+    /// Dock. Added within schema v1: absent sections take defaults.
+    pub dock: Dock,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             general: General::default(),
             appearance: Appearance::default(),
             log: Log::default(),
+            dock: Dock::default(),
         }
     }
 }
@@ -82,6 +85,26 @@ pub enum Motion {
     Reduced,
     /// Full animation.
     Full,
+}
+
+/// Dock settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dock {
+    /// Show the dock.
+    pub enabled: bool,
+    /// Paths of pinned apps (executables or shortcuts), left to right.
+    /// Empty means a built-in default set.
+    pub pinned: Vec<String>,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinned: Vec::new(),
+        }
+    }
 }
 
 /// Logging settings.
@@ -284,6 +307,16 @@ mod tests {
         assert_eq!(c.appearance.theme, Theme::Dark);
         assert_eq!(c.appearance.motion, Motion::System);
         assert_eq!(c.log.level, LogLevel::Info);
+    }
+
+    #[test]
+    fn dock_section_is_optional_and_parsed() {
+        let c = parse("version = 1\n").expect("parse");
+        assert!(c.dock.enabled && c.dock.pinned.is_empty());
+        let c =
+            parse("version = 1\n[dock]\nenabled = false\npinned = ['C:\\a.exe']\n").expect("parse");
+        assert!(!c.dock.enabled);
+        assert_eq!(c.dock.pinned, [r"C:\a.exe"]);
     }
 
     #[test]
