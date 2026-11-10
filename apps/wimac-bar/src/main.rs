@@ -20,6 +20,8 @@ mod bluetooth;
 #[cfg(windows)]
 mod clock;
 #[cfg(windows)]
+mod dock;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod icons;
@@ -144,6 +146,31 @@ mod app {
         Ok(bars)
     }
 
+    /// Create the dock on the primary display, if enabled and non-empty.
+    fn build_dock(
+        gfx: &Rc<Gfx>,
+        icons: &crate::icons::Icons,
+        backdrop: Option<&crate::backdrop::Backdrop>,
+        config: &Config,
+    ) -> Option<crate::dock::Dock> {
+        if !config.dock.enabled {
+            return None;
+        }
+        let items = crate::dock::resolve_items(&config.dock.pinned);
+        if items.is_empty() {
+            return None;
+        }
+        let displays = Win32DisplayProvider.displays().ok()?;
+        let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
+        match crate::dock::Dock::new(gfx.clone(), icons, backdrop, displays.first()?, mode, items) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("wimac-bar: dock failed: {e}");
+                None
+            }
+        }
+    }
+
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
         let status = sources.read();
         let (date, time) = clock::now_text();
@@ -209,6 +236,7 @@ mod app {
         let hinst = unsafe { GetModuleHandleW(None)? };
         bar::register_class(hinst.into())?;
         crate::panel::register_class(hinst.into())?;
+        crate::dock::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -227,6 +255,7 @@ mod app {
         // first deactivates and closes it) toggles instead of reopening.
         let mut last_closed: Option<(PanelKind, Instant)> = None;
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
+        let mut dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
             bars.len(),
@@ -394,10 +423,18 @@ mod app {
                         }
                         continue;
                     }
+                    crate::dock::WM_APP_FULLSCREEN => {
+                        if let Some(d) = &dock {
+                            d.set_visible(msg.lParam.0 == 0);
+                        }
+                        continue;
+                    }
                     WM_APP_REBUILD => {
                         panel = None;
                         bars.clear();
                         bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
+                        drop(dock.take());
+                        dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
                         continue;
                     }
                     _ => {}

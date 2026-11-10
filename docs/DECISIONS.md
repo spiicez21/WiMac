@@ -115,3 +115,14 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Risk:** Microsoft may change or remove `IPolicyConfig` without notice. Switching must be re-tested on each Windows feature update.
 
 **Revisit when:** Windows ships a public API for selecting the default endpoint.
+
+## ADR-012: Bar and dock share one UI process
+**Status:** Accepted (2026-11-10)
+
+**Decision:** The dock runs inside `wimac-bar.exe`, next to the bar and its panels, instead of in a separate process.
+
+**Reason:** They share one D3D/D2D device, one DirectComposition device, one glass compositor and one icon loader. A second process would roughly double the measured ~45 MB baseline (M0 report §6) for no user benefit. The core already supervises and restarts this process (PR #23), so a dock crash recovers the same way a bar crash does.
+
+**Cost:** A crash in the dock also restarts the bar, and the other way round.
+
+**Revisit when:** Either module has crash-rate data that justifies isolating it, or a module needs a different integrity level.
