@@ -17,6 +17,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows_core::{HSTRING, Interface};
 
+/// Pure: the size to ask Windows for when an icon will be shown at `px`.
+///
+/// Windows only stores icons at a few sizes (16, 24, 32, 48, 256…); asking for
+/// the on-screen size (e.g. 50 px at 125%) makes it upscale a smaller image,
+/// which looks pixelated. Ask for at least twice the size, rounded up to 256
+/// (the high-quality image), and let Direct2D scale it down smoothly.
+pub fn source_size(px: u32) -> u32 {
+    if px.saturating_mul(2) <= 48 { 48 } else { 256 }
+}
+
 /// Icon loader holding one WIC factory. Create on the UI thread after COM init.
 pub struct Icons {
     wic: IWICImagingFactory,
@@ -38,7 +48,7 @@ impl Icons {
         // SAFETY: valid path and out-pointer; the icon is destroyed below once
         // WIC has copied its pixels.
         unsafe {
-            SHDefExtractIconW(&path, 0, 0, Some(&mut icon), None, px.clamp(16, 256))
+            SHDefExtractIconW(&path, 0, 0, Some(&mut icon), None, source_size(px))
                 .ok()
                 .ok()?;
             if icon.is_invalid() {
@@ -66,7 +76,7 @@ impl Icons {
     /// as a PBGRA bitmap. Gives crisp large icons, including for shortcuts.
     pub fn load_shell(&self, path: &str, px: u32) -> Option<IWICBitmapSource> {
         let wide = HSTRING::from(path);
-        let side = px.clamp(16, 256) as i32;
+        let side = source_size(px) as i32;
         // SAFETY: valid path string; the HBITMAP is deleted below once WIC has
         // copied its pixels.
         unsafe {
@@ -95,5 +105,19 @@ impl Icons {
                 .ok()?;
             converter.cast().ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_larger_source_images() {
+        assert_eq!(source_size(16), 48, "small glyph-size icons");
+        assert_eq!(source_size(20), 48);
+        assert_eq!(source_size(25), 256, "mixer icons at 125%");
+        assert_eq!(source_size(50), 256, "dock icons at 125%");
+        assert_eq!(source_size(400), 256, "capped");
     }
 }
