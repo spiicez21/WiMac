@@ -32,6 +32,8 @@ mod policy;
 #[cfg(windows)]
 mod radios;
 #[cfg(windows)]
+mod running;
+#[cfg(windows)]
 mod status;
 #[cfg(windows)]
 mod theme;
@@ -156,7 +158,10 @@ mod app {
         if !config.dock.enabled {
             return None;
         }
-        let items = crate::dock::resolve_items(&config.dock.pinned);
+        let items = crate::dock::merge(
+            crate::dock::resolve_items(&config.dock.pinned),
+            &crate::running::running_apps(),
+        );
         if items.is_empty() {
             return None;
         }
@@ -256,6 +261,10 @@ mod app {
         let mut last_closed: Option<(PanelKind, Instant)> = None;
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
         let mut dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+        // Running-app indicators: window events are debounced by a short timer.
+        let _window_watch = crate::running::WindowWatch::start(ui_thread);
+        let mut windows_timer = 0usize;
+        let mut dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
             bars.len(),
@@ -423,6 +432,34 @@ mod app {
                         }
                         continue;
                     }
+                    crate::running::WM_APP_WINDOWS => {
+                        if windows_timer == 0 {
+                            // SAFETY: thread timer without callback.
+                            windows_timer = unsafe { SetTimer(None, 0, 250, None) };
+                        }
+                        continue;
+                    }
+                    WM_TIMER if windows_timer != 0 && msg.wParam.0 == windows_timer => {
+                        // SAFETY: killing our own thread timer.
+                        let _ = unsafe { KillTimer(None, windows_timer) };
+                        windows_timer = 0;
+                        if config.dock.enabled {
+                            let items = crate::dock::merge(
+                                crate::dock::resolve_items(&config.dock.pinned),
+                                &crate::running::running_apps(),
+                            );
+                            let key = crate::dock::layout_key(&items);
+                            if key != dock_key {
+                                drop(dock.take());
+                                dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                                dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+                            } else if let Some(d) = &dock {
+                                // Same layout: refresh window handles for clicks.
+                                d.set_items_windows(&items);
+                            }
+                        }
+                        continue;
+                    }
                     crate::dock::WM_APP_FULLSCREEN => {
                         if let Some(d) = &dock {
                             d.set_visible(msg.lParam.0 == 0);
@@ -435,6 +472,7 @@ mod app {
                         bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
                         drop(dock.take());
                         dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                        dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         continue;
                     }
                     _ => {}

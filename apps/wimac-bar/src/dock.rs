@@ -14,7 +14,7 @@ use wimac_platform::DisplayInfo;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
 use windows::Win32::Graphics::Dwm::{
@@ -42,6 +42,7 @@ use windows_numerics::Matrix3x2;
 use crate::backdrop::Backdrop;
 use crate::gfx::Gfx;
 use crate::icons::Icons;
+use crate::running::{RunningApp, path_key};
 use crate::theme::{self, Mode, Palette};
 use crate::uia::BarProvider;
 
@@ -60,13 +61,48 @@ const GAP: f32 = 8.0;
 /// Distance from the bottom of the work area.
 const MARGIN: f32 = 10.0;
 
-/// One pinned app.
+/// One dock entry: a pinned app and/or a running one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockItem {
     /// Display name, e.g. "Microsoft Edge".
     pub name: String,
     /// Executable or shortcut path.
     pub path: String,
+    /// A window of the running app (`None` = not running).
+    pub window: Option<isize>,
+}
+
+/// Pure: pinned items get the window of a matching running app; running apps
+/// that are not pinned are appended after the pins, in Z-order.
+pub fn merge(pinned: Vec<DockItem>, running: &[RunningApp]) -> Vec<DockItem> {
+    let mut out = pinned;
+    for item in &mut out {
+        let key = path_key(&item.path);
+        item.window = running
+            .iter()
+            .find(|r| path_key(&r.path) == key)
+            .map(|r| r.window);
+    }
+    for r in running {
+        let key = path_key(&r.path);
+        if !out.iter().any(|i| path_key(&i.path) == key) {
+            out.push(DockItem {
+                name: crate::audio::file_description(&r.path)
+                    .unwrap_or_else(|| crate::audio::app_name_from_path(&r.path)),
+                path: r.path.clone(),
+                window: Some(r.window),
+            });
+        }
+    }
+    out
+}
+
+/// Pure: what decides whether the dock must be rebuilt (paths + running state).
+pub fn layout_key(items: &[DockItem]) -> Vec<(String, bool)> {
+    items
+        .iter()
+        .map(|i| (path_key(&i.path), i.window.is_some()))
+        .collect()
 }
 
 /// Pure: dock size in DIPs for `n` icons.
@@ -139,6 +175,7 @@ pub fn resolve_items(pinned: &[String]) -> Vec<DockItem> {
             out.push(DockItem {
                 name,
                 path: p.clone(),
+                window: None,
             });
         }
     }
@@ -152,7 +189,7 @@ struct DockData {
     dpi: u32,
     palette: Palette,
     glass: bool,
-    items: Vec<DockItem>,
+    items: std::cell::RefCell<Vec<DockItem>>,
     bitmaps: Vec<Option<IWICBitmapSource>>,
     hover: Cell<Option<usize>>,
     tracking: Cell<bool>,
@@ -166,7 +203,7 @@ impl DockData {
 
     fn draw(&self) -> Result<()> {
         let s = self.scale();
-        let (w, h) = dock_size(self.items.len());
+        let (w, h) = dock_size(self.items.borrow().len());
         let p = &self.palette;
         let mut offset = POINT::default();
         // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
@@ -246,15 +283,37 @@ impl DockData {
                     ),
                 }
             }
+            // Running indicators: a small dot under each running app's icon.
+            let dot = dc.CreateSolidColorBrush(&p.primary, None)?;
+            for (i, item) in self.items.borrow().iter().enumerate() {
+                if item.window.is_some() {
+                    let cx = icon_left(i) + ICON / 2.0;
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: windows_numerics::Vector2 {
+                                X: cx,
+                                Y: PAD + ICON + PAD / 2.0,
+                            },
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        &dot,
+                    );
+                }
+            }
             self.surface.EndDraw()?;
         }
         self.gfx.commit()
     }
 
     fn launch(&self, i: usize) {
-        let Some(item) = self.items.get(i) else {
+        let Some(item) = self.items.borrow().get(i).cloned() else {
             return;
         };
+        if let Some(window) = item.window {
+            crate::running::activate(window);
+            return;
+        }
         let path = HSTRING::from(item.path.as_str());
         // SAFETY: valid wide strings that outlive the call; no owner window.
         let r = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
@@ -369,7 +428,7 @@ impl Dock {
             dpi: display.dpi,
             palette: theme::palette(mode),
             glass: backdrop_target.is_some(),
-            items,
+            items: std::cell::RefCell::new(items),
             hover: Cell::new(None),
             tracking: Cell::new(false),
             provider: BarProvider::create(hwnd, name),
@@ -386,6 +445,25 @@ impl Dock {
             _backdrop: backdrop_target,
             data,
         })
+    }
+
+    /// The layout key of the items currently shown.
+    pub fn key(&self) -> Vec<(String, bool)> {
+        // SAFETY: `data` is valid while the dock lives.
+        unsafe { self.data.as_ref() }
+            .map(|d| layout_key(&d.items.borrow()))
+            .unwrap_or_default()
+    }
+
+    /// Update window handles without rebuilding (layout unchanged).
+    pub fn set_items_windows(&self, items: &[DockItem]) {
+        // SAFETY: `data` is valid while the dock lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            let mut current = d.items.borrow_mut();
+            for (c, n) in current.iter_mut().zip(items) {
+                c.window = n.window;
+            }
+        }
     }
 
     /// Show or hide the dock (hidden while a full-screen app is in front).
@@ -439,7 +517,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
             let (x, y) = point();
-            let now = hit(x, y, d.items.len());
+            let now = hit(x, y, d.items.borrow().len());
             if d.hover.replace(now) != now {
                 let _ = d.draw();
             }
@@ -454,7 +532,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             let (x, y) = point();
-            if let Some(i) = hit(x, y, d.items.len()) {
+            if let Some(i) = hit(x, y, d.items.borrow().len()) {
                 d.launch(i);
             }
             LRESULT(0)
@@ -497,6 +575,52 @@ mod tests {
             bottom: 1040,
         };
         assert_eq!(position(work, (200, 60), 10), (-1060, 970));
+    }
+
+    fn item(path: &str) -> DockItem {
+        DockItem {
+            name: path.into(),
+            path: path.into(),
+            window: None,
+        }
+    }
+
+    #[test]
+    fn merge_marks_pins_and_appends_unpinned_running_apps() {
+        let pins = vec![item(r"C:\A\app.exe"), item(r"C:\B\edge.exe")];
+        let running = vec![
+            RunningApp {
+                path: r"c:\b\EDGE.exe".into(),
+                window: 7,
+            },
+            RunningApp {
+                path: r"C:\C\zeta.exe".into(),
+                window: 9,
+            },
+        ];
+        let out = merge(pins, &running);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].window, None, "pinned, not running");
+        assert_eq!(
+            out[1].window,
+            Some(7),
+            "pinned + running (case-insensitive)"
+        );
+        assert_eq!(
+            (out[2].path.as_str(), out[2].window),
+            (r"C:\C\zeta.exe", Some(9))
+        );
+    }
+
+    #[test]
+    fn layout_key_changes_only_with_set_or_running_state() {
+        let mut a = vec![item("x.exe")];
+        let k1 = layout_key(&a);
+        a[0].window = Some(1);
+        let k2 = layout_key(&a);
+        a[0].window = Some(2); // different window, same state
+        assert_ne!(k1, k2);
+        assert_eq!(k2, layout_key(&a));
     }
 
     #[test]

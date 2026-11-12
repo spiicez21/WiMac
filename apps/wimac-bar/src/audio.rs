@@ -300,7 +300,7 @@ pub fn file_description(path: &str) -> Option<String> {
 }
 
 /// Full image path of a process (no injection; query-only access).
-fn process_path(pid: u32) -> Option<String> {
+pub fn process_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
