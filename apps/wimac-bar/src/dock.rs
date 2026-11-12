@@ -31,11 +31,11 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WM_APP, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostThreadMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetTimer, SetWindowLongPtrW, ShowWindow, WM_APP,
+    WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
@@ -46,6 +46,66 @@ use crate::icons::Icons;
 use crate::running::{RunningApp, path_key};
 use crate::theme::{self, Mode, Palette};
 use crate::uia::BarProvider;
+
+/// Thread message: right-click on dock icon `wParam`; `lParam` packs the
+/// menu anchor (screen px): x in the low 16 bits, y in the high 16.
+pub const WM_APP_DOCK_MENU: u32 = WM_APP + 10;
+
+/// What a dock icon's menu can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockAction {
+    /// Launch a pinned app that is not running.
+    Open,
+    /// Launch another instance / window of a running app.
+    NewWindow,
+    /// Add to the pinned apps.
+    Pin,
+    /// Remove from the pinned apps.
+    Unpin,
+    /// Ask all of the app's windows to close (WM_CLOSE, like clicking ×).
+    Quit,
+}
+
+impl DockAction {
+    /// Menu label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::NewWindow => "New window",
+            Self::Pin => "Pin to Dock",
+            Self::Unpin => "Unpin from Dock",
+            Self::Quit => "Quit",
+        }
+    }
+}
+
+/// Pure: menu actions for an icon.
+pub fn menu_actions(pinned: bool, running: bool) -> Vec<DockAction> {
+    let mut v = vec![if running {
+        DockAction::NewWindow
+    } else {
+        DockAction::Open
+    }];
+    v.push(if pinned {
+        DockAction::Unpin
+    } else {
+        DockAction::Pin
+    });
+    if running {
+        v.push(DockAction::Quit);
+    }
+    v
+}
+
+/// Launch an app by path (executable or shortcut).
+pub fn launch_path(path: &str) {
+    let wide = HSTRING::from(path);
+    // SAFETY: valid wide strings that outlive the call; no owner window.
+    let r = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        eprintln!("wimac-bar: could not launch {path} ({})", r.0 as isize);
+    }
+}
 
 /// Thread message: a full-screen app opened (`lParam` != 0) or closed (0).
 pub const WM_APP_FULLSCREEN: u32 = WM_APP + 7;
@@ -209,9 +269,9 @@ pub fn default_pins() -> Vec<String> {
 
 /// Turn configured paths (or the defaults) into items, skipping missing files
 /// and duplicates.
-pub fn resolve_items(pinned: &[String]) -> Vec<DockItem> {
+pub fn resolve_items(pinned: &[String], customized: bool) -> Vec<DockItem> {
     let defaults;
-    let paths = if pinned.is_empty() {
+    let paths = if pinned.is_empty() && !customized {
         defaults = default_pins();
         &defaults[..]
     } else {
@@ -261,6 +321,7 @@ struct DockData {
     animating: Cell<bool>,
     /// Reduced motion: jump straight to end states, no bounce.
     reduced_motion: bool,
+    owner_thread: u32,
     provider: IRawElementProviderSimple,
 }
 
@@ -387,6 +448,25 @@ impl DockData {
             self.surface.EndDraw()?;
         }
         self.gfx.commit()
+    }
+
+    /// Ask the UI thread to open icon `i`'s menu, anchored above the icon.
+    fn request_menu(&self, i: usize) {
+        let sep = separator(self.items.borrow().len(), self.pinned);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        // SAFETY: valid window and out-pointer.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut wr) };
+        let cx = wr.left + ((icon_left(i, sep) + ICON / 2.0) * self.scale()).round() as i32;
+        let packed = (cx as u16 as isize) | ((wr.top as u16 as isize) << 16);
+        // SAFETY: plain message to our own UI thread.
+        let _ = unsafe {
+            PostThreadMessageW(
+                self.owner_thread,
+                WM_APP_DOCK_MENU,
+                WPARAM(i),
+                LPARAM(packed),
+            )
+        };
     }
 
     /// Start (or, with reduced motion, finish) the animation toward the
@@ -577,6 +657,8 @@ impl Dock {
             bounce: std::cell::RefCell::new(vec![None; n_items]),
             animating: Cell::new(false),
             reduced_motion,
+            // SAFETY: no preconditions.
+            owner_thread: unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
             provider: BarProvider::create(hwnd, name),
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
@@ -592,6 +674,13 @@ impl Dock {
             }
             (*data).draw()?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Test hook for screenshots: open icon N's menu at startup.
+            if let Some(i) = std::env::var("WIMAC_DOCK_MENU")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                (*data).request_menu(i);
+            }
         }
         Ok(Self {
             hwnd,
@@ -599,6 +688,14 @@ impl Dock {
             _backdrop: backdrop_target,
             data,
         })
+    }
+
+    /// Item `i` and whether it is pinned.
+    pub fn item(&self, i: usize) -> Option<(DockItem, bool)> {
+        // SAFETY: `data` is valid while the dock lives.
+        let d = unsafe { self.data.as_ref() }?;
+        let item = d.items.borrow().get(i).cloned()?;
+        Some((item, i < d.pinned))
     }
 
     /// The layout key of the items currently shown.
@@ -691,6 +788,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(i) = hit(x, y, n, separator(n, d.pinned)) {
                 d.launch(i);
                 d.animate();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = point();
+            let n = d.items.borrow().len();
+            let sep = separator(n, d.pinned);
+            if let Some(i) = hit(x, y, n, sep) {
+                d.request_menu(i);
             }
             LRESULT(0)
         }
@@ -836,7 +942,20 @@ mod tests {
 
     #[test]
     fn resolve_skips_missing_files() {
-        let items = resolve_items(&[r"Z:\definitely\missing.exe".to_string()]);
+        let items = resolve_items(&[r"Z:\definitely\missing.exe".to_string()], true);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn customised_empty_pins_mean_no_pins() {
+        assert!(resolve_items(&[], true).is_empty());
+    }
+
+    #[test]
+    fn menu_actions_match_state() {
+        use DockAction::*;
+        assert_eq!(menu_actions(true, false), [Open, Unpin]);
+        assert_eq!(menu_actions(true, true), [NewWindow, Unpin, Quit]);
+        assert_eq!(menu_actions(false, true), [NewWindow, Pin, Quit]);
     }
 }

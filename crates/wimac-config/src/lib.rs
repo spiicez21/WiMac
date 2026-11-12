@@ -94,8 +94,10 @@ pub struct Dock {
     /// Show the dock.
     pub enabled: bool,
     /// Paths of pinned apps (executables or shortcuts), left to right.
-    /// Empty means a built-in default set.
     pub pinned: Vec<String>,
+    /// `false` until the user edits pins: an uncustomised, empty list means
+    /// the built-in defaults; once customised, empty really means no pins.
+    pub customized: bool,
 }
 
 impl Default for Dock {
@@ -103,6 +105,7 @@ impl Default for Dock {
         Self {
             enabled: true,
             pinned: Vec::new(),
+            customized: false,
         }
     }
 }

@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    OBJID_WINDOW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_TOOLWINDOW,
+    OBJID_WINDOW, PostMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows_core::BOOL;
 
@@ -110,6 +110,32 @@ pub fn running_apps() -> Vec<RunningApp> {
     let mut seen = std::collections::HashSet::new();
     out.retain(|a| seen.insert(path_key(&a.path)));
     out
+}
+
+/// Ask every app window of `path` to close, like clicking its × button
+/// (WM_CLOSE). Apps can still prompt to save; nothing is force-killed.
+pub fn close_app(path: &str) {
+    let key = path_key(path);
+    let mut all: Vec<RunningApp> = Vec::new();
+    // SAFETY: the callback only dereferences `all` during this synchronous call.
+    let _ = unsafe { EnumWindows(Some(collect_all), LPARAM(&mut all as *mut _ as isize)) };
+    for app in all.iter().filter(|a| path_key(&a.path) == key) {
+        // SAFETY: posting WM_CLOSE to a top-level window; harmless if it closed.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(app.window as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+unsafe extern "system" fn collect_all(hwnd: HWND, data: LPARAM) -> BOOL {
+    // Same filter as `collect`, without merging per executable.
+    // SAFETY: forwarded unchanged to `collect`, which documents its contract.
+    unsafe { collect(hwnd, data) }
 }
 
 /// Bring an app's window to the front, restoring it if minimised.
