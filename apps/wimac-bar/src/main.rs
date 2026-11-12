@@ -158,16 +158,27 @@ mod app {
         if !config.dock.enabled {
             return None;
         }
-        let items = crate::dock::merge(
-            crate::dock::resolve_items(&config.dock.pinned),
-            &crate::running::running_apps(),
-        );
+        let pins = crate::dock::resolve_items(&config.dock.pinned);
+        let pinned = pins.len();
+        let items = crate::dock::merge(pins, &crate::running::running_apps());
         if items.is_empty() {
             return None;
         }
         let displays = Win32DisplayProvider.displays().ok()?;
         let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
-        match crate::dock::Dock::new(gfx.clone(), icons, backdrop, displays.first()?, mode, items) {
+        let reduced_motion = !theme::animations_enabled(config.appearance.motion);
+        match crate::dock::Dock::new(
+            gfx.clone(),
+            icons,
+            backdrop,
+            displays.first()?,
+            items,
+            crate::dock::DockStyle {
+                mode,
+                pinned,
+                reduced_motion,
+            },
+        ) {
             Ok(d) => Some(d),
             Err(e) => {
                 eprintln!("wimac-bar: dock failed: {e}");
