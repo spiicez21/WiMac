@@ -26,6 +26,8 @@ mod gfx;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod policy;
@@ -158,7 +160,7 @@ mod app {
         if !config.dock.enabled {
             return None;
         }
-        let pins = crate::dock::resolve_items(&config.dock.pinned);
+        let pins = crate::dock::resolve_items(&config.dock.pinned, config.dock.customized);
         let pinned = pins.len();
         let items = crate::dock::merge(pins, &crate::running::running_apps());
         if items.is_empty() {
@@ -185,6 +187,38 @@ mod app {
                 None
             }
         }
+    }
+
+    /// Change the pinned apps and save them to config.toml atomically.
+    ///
+    /// The file is re-read first so edits made elsewhere are kept; only the
+    /// dock section changes. The first edit materialises the default pins so
+    /// they do not silently disappear.
+    fn edit_pins(
+        paths: &Paths,
+        config: &mut Config,
+        edit: impl FnOnce(&mut Vec<String>),
+    ) -> std::result::Result<(), String> {
+        let mut pins: Vec<String> = if config.dock.customized {
+            config.dock.pinned.clone()
+        } else {
+            crate::dock::resolve_items(&config.dock.pinned, false)
+                .into_iter()
+                .map(|i| i.path)
+                .collect()
+        };
+        edit(&mut pins);
+        let file = paths.config_file();
+        let mut on_disk = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| wimac_config::parse(&t).ok())
+            .unwrap_or_else(|| config.clone());
+        on_disk.dock.pinned = pins.clone();
+        on_disk.dock.customized = true;
+        wimac_config::save(&file, &on_disk).map_err(|e| e.to_string())?;
+        config.dock.pinned = pins;
+        config.dock.customized = true;
+        Ok(())
     }
 
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
@@ -246,13 +280,14 @@ mod app {
                 }
             })
             .map_err(to_error)?;
-        let config = read_config(args.data_dir.clone());
+        let mut config = read_config(args.data_dir.clone());
         enable_per_monitor_dpi_awareness();
         // SAFETY: querying the current module handle has no preconditions.
         let hinst = unsafe { GetModuleHandleW(None)? };
         bar::register_class(hinst.into())?;
         crate::panel::register_class(hinst.into())?;
         crate::dock::register_class(hinst.into())?;
+        crate::menu::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -276,6 +311,12 @@ mod app {
         let _window_watch = crate::running::WindowWatch::start(ui_thread);
         let mut windows_timer = 0usize;
         let mut dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+        // Open dock menu, with the item and actions it was opened for.
+        let mut dock_menu: Option<(
+            crate::menu::Menu,
+            crate::dock::DockItem,
+            Vec<crate::dock::DockAction>,
+        )> = None;
         eprintln!(
             "wimac-bar: {} bar(s), first frame in {:.1} ms",
             bars.len(),
@@ -456,7 +497,10 @@ mod app {
                         windows_timer = 0;
                         if config.dock.enabled {
                             let items = crate::dock::merge(
-                                crate::dock::resolve_items(&config.dock.pinned),
+                                crate::dock::resolve_items(
+                                    &config.dock.pinned,
+                                    config.dock.customized,
+                                ),
                                 &crate::running::running_apps(),
                             );
                             let key = crate::dock::layout_key(&items);
@@ -468,6 +512,80 @@ mod app {
                                 // Same layout: refresh window handles for clicks.
                                 d.set_items_windows(&items);
                             }
+                        }
+                        continue;
+                    }
+                    crate::dock::WM_APP_DOCK_MENU => {
+                        dock_menu = None;
+                        let Some((item, pinned)) = dock.as_ref().and_then(|d| d.item(msg.wParam.0))
+                        else {
+                            continue;
+                        };
+                        let actions = crate::dock::menu_actions(pinned, item.window.is_some());
+                        let Some(display) = Win32DisplayProvider
+                            .displays()
+                            .ok()
+                            .and_then(|ds| ds.into_iter().next())
+                        else {
+                            continue;
+                        };
+                        let spec = crate::menu::MenuSpec {
+                            items: actions.iter().map(|a| a.label().to_string()).collect(),
+                            tag: msg.wParam.0,
+                            anchor: (
+                                (msg.lParam.0 & 0xFFFF) as i16 as i32,
+                                ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+                            ),
+                            monitor: (display.bounds.left, display.bounds.right),
+                            dpi: display.dpi,
+                            mode: theme::resolve(
+                                config.appearance.theme,
+                                theme::system_uses_light_theme(),
+                            ),
+                            owner_thread: ui_thread,
+                        };
+                        match crate::menu::Menu::open(gfx.clone(), backdrop.as_deref(), spec) {
+                            Ok(m) => dock_menu = Some((m, item, actions)),
+                            Err(e) => eprintln!("wimac-bar: dock menu failed: {e}"),
+                        }
+                        continue;
+                    }
+                    crate::menu::WM_APP_MENU_PICK => {
+                        let Some((_menu, item, actions)) = dock_menu.take() else {
+                            continue;
+                        };
+                        let Some(action) = usize::try_from(msg.lParam.0)
+                            .ok()
+                            .and_then(|i| actions.get(i).copied())
+                        else {
+                            continue;
+                        };
+                        use crate::dock::DockAction;
+                        let key = crate::running::path_key(&item.path);
+                        let pins_changed = match action {
+                            DockAction::Open | DockAction::NewWindow => {
+                                crate::dock::launch_path(&item.path);
+                                false
+                            }
+                            DockAction::Quit => {
+                                crate::running::close_app(&item.path);
+                                false
+                            }
+                            DockAction::Pin => {
+                                edit_pins(&paths, &mut config, |p| p.push(item.path.clone()))
+                                    .map_err(|e| eprintln!("wimac-bar: could not save pins: {e}"))
+                                    .is_ok()
+                            }
+                            DockAction::Unpin => edit_pins(&paths, &mut config, |p| {
+                                p.retain(|x| crate::running::path_key(x) != key)
+                            })
+                            .map_err(|e| eprintln!("wimac-bar: could not save pins: {e}"))
+                            .is_ok(),
+                        };
+                        if pins_changed {
+                            drop(dock.take());
+                            dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                            dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         }
                         continue;
                     }
