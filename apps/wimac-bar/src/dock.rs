@@ -32,9 +32,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW,
-    LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetWindowLongPtrW,
-    ShowWindow, WM_APP, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetTimer,
+    SetWindowLongPtrW, ShowWindow, WM_APP, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
@@ -105,27 +106,83 @@ pub fn layout_key(items: &[DockItem]) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Pure: dock size in DIPs for `n` icons.
-pub fn dock_size(n: usize) -> (f32, f32) {
+/// Extra width of the separator between pinned and other running apps.
+const SEP_W: f32 = 14.0;
+/// Hovered icon grows by this fraction.
+const MAGNIFY: f32 = 0.12;
+/// Hovered icon rises by this many DIPs.
+const LIFT: f32 = 3.0;
+/// Launch bounce height in DIPs (stays inside the dock's padding).
+const BOUNCE_H: f32 = 5.0;
+/// Launch bounce duration.
+const BOUNCE_MS: f32 = 650.0;
+/// Animation frame interval.
+const FRAME_MS: u32 = 16;
+/// Animation timer id on the dock window.
+const ANIM_TIMER: usize = 1;
+
+/// Pure: the separator sits before icon `pinned` when there are both pinned
+/// and unpinned (running) apps.
+pub fn separator(n: usize, pinned: usize) -> Option<usize> {
+    (pinned > 0 && pinned < n).then_some(pinned)
+}
+
+/// Pure: dock size in DIPs for `n` icons, with an optional separator.
+pub fn dock_size(n: usize, sep: Option<usize>) -> (f32, f32) {
     let n = n.max(1) as f32;
-    (2.0 * PAD + n * ICON + (n - 1.0) * GAP, 2.0 * PAD + ICON)
+    let sep_w = if sep.is_some() { SEP_W } else { 0.0 };
+    (
+        2.0 * PAD + n * ICON + (n - 1.0) * GAP + sep_w,
+        2.0 * PAD + ICON,
+    )
 }
 
 /// Pure: left edge of icon `i` in DIPs.
-fn icon_left(i: usize) -> f32 {
-    PAD + i as f32 * (ICON + GAP)
+fn icon_left(i: usize, sep: Option<usize>) -> f32 {
+    let shift = if sep.is_some_and(|k| i >= k) {
+        SEP_W
+    } else {
+        0.0
+    };
+    PAD + i as f32 * (ICON + GAP) + shift
 }
 
-/// Pure: which icon is under a point (DIPs), if any. Each icon owns half of
-/// the gap on either side so there are no dead zones between icons.
-pub fn hit(x: f32, y: f32, n: usize) -> Option<usize> {
-    let (w, h) = dock_size(n);
+/// Pure: which icon is under a point (DIPs). The nearest icon centre wins, so
+/// gaps, the separator and the outer padding have no dead zones.
+pub fn hit(x: f32, y: f32, n: usize, sep: Option<usize>) -> Option<usize> {
+    let (w, h) = dock_size(n, sep);
     if n == 0 || !(0.0..h).contains(&y) || !(0.0..w).contains(&x) {
         return None;
     }
-    // The end icons also own the outer padding next to them.
-    let rel = (x - PAD + GAP / 2.0).max(0.0);
-    Some(((rel / (ICON + GAP)) as usize).min(n - 1))
+    (0..n).min_by(|&a, &b| {
+        let d = |i| (icon_left(i, sep) + ICON / 2.0 - x).abs();
+        d(a).total_cmp(&d(b))
+    })
+}
+
+/// Pure: magnification target (0..=1) of icon `i` for the hovered icon.
+pub fn magnify_target(i: usize, hover: Option<usize>) -> f32 {
+    match hover.map(|h| h.abs_diff(i)) {
+        Some(0) => 1.0,
+        Some(1) => 0.35,
+        _ => 0.0,
+    }
+}
+
+/// Pure: launch-bounce height (DIPs) at `elapsed_ms`: two decaying hops.
+pub fn bounce_height(elapsed_ms: f32) -> f32 {
+    let p = (elapsed_ms / BOUNCE_MS).clamp(0.0, 1.0);
+    BOUNCE_H * (std::f32::consts::TAU * p).sin().abs() * (1.0 - p)
+}
+
+/// Pure: ease `current` toward `target` by one frame; snaps when close.
+pub fn ease(current: f32, target: f32) -> f32 {
+    let next = current + (target - current) * 0.3;
+    if (next - target).abs() < 0.01 {
+        target
+    } else {
+        next
+    }
 }
 
 /// Pure: top-left (px) of a dock of `size` px centred at the bottom of `work`.
@@ -193,6 +250,17 @@ struct DockData {
     bitmaps: Vec<Option<IWICBitmapSource>>,
     hover: Cell<Option<usize>>,
     tracking: Cell<bool>,
+    hwnd: HWND,
+    /// Icons before the separator (pinned apps).
+    pinned: usize,
+    /// Per-icon magnification, 0..=1, eased toward `magnify_target`.
+    magnify: std::cell::RefCell<Vec<f32>>,
+    /// Per-icon launch time while bouncing.
+    bounce: std::cell::RefCell<Vec<Option<std::time::Instant>>>,
+    /// Whether the animation timer is running.
+    animating: Cell<bool>,
+    /// Reduced motion: jump straight to end states, no bounce.
+    reduced_motion: bool,
     provider: IRawElementProviderSimple,
 }
 
@@ -203,7 +271,9 @@ impl DockData {
 
     fn draw(&self) -> Result<()> {
         let s = self.scale();
-        let (w, h) = dock_size(self.items.borrow().len());
+        let n = self.items.borrow().len();
+        let sep = separator(n, self.pinned);
+        let (w, h) = dock_size(n, sep);
         let p = &self.palette;
         let mut offset = POINT::default();
         // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
@@ -240,29 +310,42 @@ impl DockData {
                 1.0 / s,
                 None,
             );
+            // Separator between pinned and other running apps.
+            if let Some(k) = sep {
+                let x = (icon_left(k - 1, sep) + ICON + icon_left(k, sep)) / 2.0;
+                let line = D2D1_COLOR_F {
+                    a: 0.22,
+                    ..p.primary
+                };
+                dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: x - 0.5 / s,
+                        top: PAD + 8.0,
+                        right: x + 0.5 / s,
+                        bottom: PAD + ICON - 8.0,
+                    },
+                    &dc.CreateSolidColorBrush(&line, None)?,
+                );
+            }
+            let magnify = self.magnify.borrow().clone();
+            let bounces = self.bounce.borrow().clone();
             for (i, bitmap) in self.bitmaps.iter().enumerate() {
-                let left = icon_left(i);
-                if self.hover.get() == Some(i) {
-                    let hl = D2D1_COLOR_F {
-                        a: 0.12,
-                        ..p.primary
-                    };
-                    dc.FillRoundedRectangle(
-                        &rr(
-                            left - 4.0,
-                            PAD - 4.0,
-                            left + ICON + 4.0,
-                            PAD + ICON + 4.0,
-                            8.0,
-                        ),
-                        &dc.CreateSolidColorBrush(&hl, None)?,
-                    );
-                }
+                // Grow from the bottom centre; lift on hover or while bouncing.
+                let v = magnify.get(i).copied().unwrap_or(0.0);
+                let hop = bounces
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|t| bounce_height(t.elapsed().as_secs_f32() * 1000.0))
+                    .unwrap_or(0.0);
+                let size = ICON * (1.0 + MAGNIFY * v);
+                let cx = icon_left(i, sep) + ICON / 2.0;
+                let bottom = PAD + ICON - (LIFT * v).max(hop);
                 let rect = D2D_RECT_F {
-                    left,
-                    top: PAD,
-                    right: left + ICON,
-                    bottom: PAD + ICON,
+                    left: cx - size / 2.0,
+                    top: bottom - size,
+                    right: cx + size / 2.0,
+                    bottom,
                 };
                 match bitmap
                     .as_ref()
@@ -287,7 +370,7 @@ impl DockData {
             let dot = dc.CreateSolidColorBrush(&p.primary, None)?;
             for (i, item) in self.items.borrow().iter().enumerate() {
                 if item.window.is_some() {
-                    let cx = icon_left(i) + ICON / 2.0;
+                    let cx = icon_left(i, sep) + ICON / 2.0;
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: windows_numerics::Vector2 {
@@ -306,6 +389,41 @@ impl DockData {
         self.gfx.commit()
     }
 
+    /// Start (or, with reduced motion, finish) the animation toward the
+    /// current hover state.
+    fn animate(&self) {
+        if self.reduced_motion {
+            let hover = self.hover.get();
+            for (i, v) in self.magnify.borrow_mut().iter_mut().enumerate() {
+                *v = magnify_target(i, hover);
+            }
+            let _ = self.draw();
+            return;
+        }
+        if !self.animating.replace(true) {
+            // SAFETY: a timer on our own window; killed when motion settles.
+            unsafe { SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, None) };
+        }
+    }
+
+    /// Advance one frame; returns true when everything has settled.
+    fn step(&self) -> bool {
+        let hover = self.hover.get();
+        let mut settled = true;
+        for (i, v) in self.magnify.borrow_mut().iter_mut().enumerate() {
+            let t = magnify_target(i, hover);
+            *v = ease(*v, t);
+            settled &= *v == t;
+        }
+        for b in self.bounce.borrow_mut().iter_mut() {
+            if b.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 >= BOUNCE_MS) {
+                *b = None;
+            }
+            settled &= b.is_none();
+        }
+        settled
+    }
+
     fn launch(&self, i: usize) {
         let Some(item) = self.items.borrow().get(i).cloned() else {
             return;
@@ -313,6 +431,11 @@ impl DockData {
         if let Some(window) = item.window {
             crate::running::activate(window);
             return;
+        }
+        if !self.reduced_motion
+            && let Some(b) = self.bounce.borrow_mut().get_mut(i)
+        {
+            *b = Some(std::time::Instant::now());
         }
         let path = HSTRING::from(item.path.as_str());
         // SAFETY: valid wide strings that outlive the call; no owner window.
@@ -344,6 +467,17 @@ pub fn register_class(hinst: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
+/// How the dock looks and moves.
+#[derive(Debug, Clone, Copy)]
+pub struct DockStyle {
+    /// Light or dark.
+    pub mode: Mode,
+    /// Number of leading items that are pinned (separator after them).
+    pub pinned: usize,
+    /// No animation (Windows "Animation effects" off or config `motion`).
+    pub reduced_motion: bool,
+}
+
 /// The dock window. Dropping it destroys the window.
 pub struct Dock {
     hwnd: HWND,
@@ -359,11 +493,17 @@ impl Dock {
         icons: &Icons,
         backdrop: Option<&Backdrop>,
         display: &DisplayInfo,
-        mode: Mode,
         items: Vec<DockItem>,
+        style: DockStyle,
     ) -> Result<Self> {
+        let DockStyle {
+            mode,
+            pinned,
+            reduced_motion,
+        } = style;
         let s = display.scale_factor();
-        let (w, h) = dock_size(items.len());
+        let n_items = items.len();
+        let (w, h) = dock_size(n_items, separator(n_items, pinned));
         let size = ((w * s).round() as i32, (h * s).round() as i32);
         let (x, y) = position(display.work_area, size, display.to_physical(MARGIN));
         // SAFETY: class registered; valid arguments; no create params.
@@ -431,11 +571,25 @@ impl Dock {
             items: std::cell::RefCell::new(items),
             hover: Cell::new(None),
             tracking: Cell::new(false),
+            hwnd,
+            pinned,
+            magnify: std::cell::RefCell::new(vec![0.0; n_items]),
+            bounce: std::cell::RefCell::new(vec![None; n_items]),
+            animating: Cell::new(false),
+            reduced_motion,
             provider: BarProvider::create(hwnd, name),
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+            // Test hook for screenshots: preset the hovered icon.
+            if let Some(i) = std::env::var("WIMAC_DOCK_HOVER")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                (*data).hover.set(Some(i));
+                (*data).animate();
+            }
             (*data).draw()?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -517,23 +671,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
             let (x, y) = point();
-            let now = hit(x, y, d.items.borrow().len());
+            let n = d.items.borrow().len();
+            let now = hit(x, y, n, separator(n, d.pinned));
             if d.hover.replace(now) != now {
-                let _ = d.draw();
+                d.animate();
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             d.tracking.set(false);
             if d.hover.take().is_some() {
-                let _ = d.draw();
+                d.animate();
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = point();
-            if let Some(i) = hit(x, y, d.items.borrow().len()) {
+            let n = d.items.borrow().len();
+            if let Some(i) = hit(x, y, n, separator(n, d.pinned)) {
                 d.launch(i);
+                d.animate();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ANIM_TIMER => {
+            let settled = d.step();
+            let _ = d.draw();
+            if settled {
+                // SAFETY: our own window's timer.
+                let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
+                d.animating.set(false);
             }
             LRESULT(0)
         }
@@ -548,22 +715,66 @@ mod tests {
 
     #[test]
     fn size_grows_with_icons() {
-        assert_eq!(dock_size(1), (60.0, 60.0));
-        assert_eq!(dock_size(3), (2.0 * PAD + 3.0 * ICON + 2.0 * GAP, 60.0));
+        assert_eq!(dock_size(1, None), (60.0, 60.0));
+        assert_eq!(
+            dock_size(3, None),
+            (2.0 * PAD + 3.0 * ICON + 2.0 * GAP, 60.0)
+        );
+        assert_eq!(dock_size(3, Some(2)).0, dock_size(3, None).0 + SEP_W);
     }
 
     #[test]
     fn hit_testing_has_no_dead_zones_between_icons() {
         let n = 3;
-        assert_eq!(hit(PAD + 1.0, 30.0, n), Some(0));
+        assert_eq!(hit(PAD + 1.0, 30.0, n, None), Some(0));
         // Middle of the gap between icons 0 and 1 belongs to icon 1's half.
-        assert_eq!(hit(PAD + ICON + GAP / 2.0 + 0.1, 30.0, n), Some(1));
-        assert_eq!(hit(PAD + ICON + GAP / 2.0 - 0.1, 30.0, n), Some(0));
-        assert_eq!(hit(dock_size(n).0 - 1.0, 30.0, n), Some(2));
-        assert_eq!(hit(1.0, 30.0, n), Some(0), "left padding belongs to icon 0");
-        assert_eq!(hit(-1.0, 30.0, n), None);
-        assert_eq!(hit(5.0, 30.0, 0), None);
-        assert_eq!(hit(20.0, 61.0, n), None);
+        assert_eq!(hit(PAD + ICON + GAP / 2.0 + 0.1, 30.0, n, None), Some(1));
+        assert_eq!(hit(PAD + ICON + GAP / 2.0 - 0.1, 30.0, n, None), Some(0));
+        assert_eq!(hit(dock_size(n, None).0 - 1.0, 30.0, n, None), Some(2));
+        assert_eq!(
+            hit(1.0, 30.0, n, None),
+            Some(0),
+            "left padding belongs to icon 0"
+        );
+        assert_eq!(hit(-1.0, 30.0, n, None), None);
+        assert_eq!(hit(5.0, 30.0, 0, None), None);
+        assert_eq!(hit(20.0, 61.0, n, None), None);
+    }
+
+    #[test]
+    fn separator_only_between_pinned_and_unpinned() {
+        assert_eq!(separator(3, 3), None, "all pinned");
+        assert_eq!(separator(3, 0), None, "nothing pinned");
+        assert_eq!(separator(5, 3), Some(3));
+        let sep = separator(5, 3);
+        assert_eq!(icon_left(3, sep) - icon_left(2, sep), ICON + GAP + SEP_W);
+        // The separator gap is split between its neighbours.
+        let mid = (icon_left(2, sep) + ICON + icon_left(3, sep)) / 2.0;
+        assert_eq!(hit(mid - 1.0, 30.0, 5, sep), Some(2));
+        assert_eq!(hit(mid + 1.0, 30.0, 5, sep), Some(3));
+    }
+
+    #[test]
+    fn magnification_and_bounce_stay_inside_the_dock() {
+        assert_eq!(magnify_target(4, Some(4)), 1.0);
+        assert_eq!(magnify_target(3, Some(4)), 0.35);
+        assert_eq!(magnify_target(1, Some(4)), 0.0);
+        assert_eq!(magnify_target(1, None), 0.0);
+        // Grown + lifted (or bouncing) icon top never leaves the dock.
+        let top = PAD + ICON - LIFT.max(BOUNCE_H) - ICON * (1.0 + MAGNIFY);
+        assert!(top >= 0.0, "icon top {top} would be clipped");
+        assert_eq!(bounce_height(0.0), 0.0);
+        assert_eq!(bounce_height(BOUNCE_MS), 0.0);
+        assert!(bounce_height(BOUNCE_MS / 4.0) > 0.0);
+    }
+
+    #[test]
+    fn ease_converges_and_snaps() {
+        let mut v = 0.0;
+        for _ in 0..30 {
+            v = ease(v, 1.0);
+        }
+        assert_eq!(v, 1.0);
     }
 
     #[test]

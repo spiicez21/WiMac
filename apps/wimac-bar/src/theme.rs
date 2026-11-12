@@ -65,6 +65,31 @@ pub fn palette(mode: Mode) -> Palette {
     }
 }
 
+/// Whether UI animation should play: the config preference, falling back to
+/// Windows' "Animation effects" setting (read only).
+pub fn animations_enabled(pref: wimac_config::Motion) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    match pref {
+        wimac_config::Motion::Reduced => false,
+        wimac_config::Motion::Full => true,
+        wimac_config::Motion::System => {
+            let mut on = windows_core::BOOL(1);
+            // SAFETY: valid out-pointer to a BOOL, as the API documents.
+            let _ = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some(&mut on as *mut windows_core::BOOL as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            on.as_bool()
+        }
+    }
+}
+
 /// Whether Windows apps use the light theme (read-only registry query).
 /// Defaults to light, the Windows default, if the value is absent.
 pub fn system_uses_light_theme() -> bool {
