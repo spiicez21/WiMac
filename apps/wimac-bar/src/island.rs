@@ -72,6 +72,28 @@ const NOTIF_R: f32 = 16.0;
 /// Gap between the player and the notification pill.
 const GROUP_GAP: f32 = 8.0;
 const NOTIF_TIMER: usize = 3;
+/// Progress-bar tick, only while the card is open and playing.
+const PROGRESS_TIMER: usize = 4;
+/// Track-change pulse duration.
+pub const PULSE_MS: f32 = 420.0;
+
+/// Pure: pulse swell (0..=1..=0) at progress `p`; 0 outside 0..1.
+pub fn pulse(p: f32) -> f32 {
+    if (0.0..1.0).contains(&p) {
+        (std::f32::consts::PI * p).sin()
+    } else {
+        0.0
+    }
+}
+
+/// Pure: progress fraction for a position and duration (0 when unknown).
+pub fn progress(position_ms: u64, duration_ms: u64) -> f32 {
+    if duration_ms == 0 {
+        0.0
+    } else {
+        (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    }
+}
 /// How long a notification stays.
 pub const NOTIF_MS: u32 = 5000;
 
@@ -198,6 +220,8 @@ struct IslandData {
     n_from: Cell<f32>,
     n_started: Cell<Option<Instant>>,
     n_show: Cell<bool>,
+    /// Track-change pulse start.
+    pulse_started: Cell<Option<Instant>>,
     name: Arc<Mutex<String>>,
     provider: IRawElementProviderSimple,
 }
@@ -219,7 +243,37 @@ impl IslandData {
     }
 
     fn running(&self) -> bool {
-        self.started.get().is_some() || self.n_started.get().is_some()
+        self.started.get().is_some()
+            || self.n_started.get().is_some()
+            || self.pulse_started.get().is_some()
+    }
+
+    /// Pill size including the track-change swell.
+    fn pill_now(&self) -> (f32, f32, f32) {
+        let (w, h, r) = pill(self.t.get());
+        let p = self
+            .pulse_started
+            .get()
+            .map(|t| pulse(t.elapsed().as_secs_f32() * 1000.0 / PULSE_MS))
+            .unwrap_or(0.0);
+        (w + 14.0 * p, h + 3.0 * p, r)
+    }
+
+    /// Keep the progress tick running only while the card is open and playing.
+    fn update_progress_timer(&self) {
+        let playing = self
+            .now
+            .borrow()
+            .as_ref()
+            .is_some_and(|n| n.playing && n.duration_ms > 0);
+        // SAFETY: our own window's timer.
+        unsafe {
+            if playing && self.t.get() > 0.99 {
+                SetTimer(Some(self.hwnd), PROGRESS_TIMER, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), PROGRESS_TIMER);
+            }
+        }
     }
 
     /// Start morphing the player toward the hover state.
@@ -268,6 +322,13 @@ impl IslandData {
                 done = false;
             }
         }
+        if let Some(start) = self.pulse_started.get() {
+            if start.elapsed().as_secs_f32() * 1000.0 >= PULSE_MS {
+                self.pulse_started.set(None);
+            } else {
+                done = false;
+            }
+        }
         if let Some(start) = self.n_started.get() {
             let p = start.elapsed().as_secs_f32() * 1000.0 / MORPH_MS;
             let to = if self.n_show.get() { 1.0 } else { 0.0 };
@@ -285,6 +346,9 @@ impl IslandData {
             }
         }
         self.apply();
+        if done {
+            self.update_progress_timer();
+        }
         done
     }
 
@@ -306,7 +370,7 @@ impl IslandData {
 
     /// Current pill rectangles (DIPs): player, notification.
     fn rects(&self) -> (Option<Span>, Option<Span>) {
-        let (w, h, _) = pill(self.t.get());
+        let (w, h, _) = self.pill_now();
         let has_player = self.now.borrow().is_some();
         let nv = self.notif_visible();
         let (pl, nl, nw) = group(has_player.then_some(w), nv);
@@ -353,7 +417,7 @@ impl IslandData {
     /// Clip the window to the current pill and redraw.
     fn apply(&self) {
         let s = self.scale();
-        let (_, _, r) = pill(self.t.get());
+        let (_, _, r) = self.pill_now();
         let (player, notif) = self.rects();
         let px = |v: f32| (v * s).round() as i32;
         let top = px(TOP_GAP);
@@ -429,7 +493,17 @@ impl IslandData {
             ),
             None => "Nothing playing".into(),
         };
+        let track_changed = match (self.now.borrow().as_ref(), now.as_ref()) {
+            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist,
+            _ => false,
+        };
         *self.now.borrow_mut() = now;
+        if track_changed && !self.reduced_motion {
+            let was = self.running();
+            self.pulse_started.set(Some(Instant::now()));
+            self.ensure_timer(was);
+        }
+        self.update_progress_timer();
         self.refresh_visibility();
         self.apply();
     }
@@ -438,7 +512,7 @@ impl IslandData {
         let s = self.scale();
         let g = &self.gfx;
         let t = self.t.get();
-        let (w, h, radius) = pill(t);
+        let (w, h, radius) = self.pill_now();
         let (player_rect, notif_rect) = self.rects();
         let has_player = player_rect.is_some();
         let left = player_rect.map(|p| p.0).unwrap_or(0.0);
@@ -736,6 +810,16 @@ impl IslandData {
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 dc.PopAxisAlignedClip();
+                // Progress: thin bar along the bottom of the text column.
+                if now.duration_ms > 0 {
+                    let frac = progress(now.position_now(), now.duration_ms);
+                    let (bx0, bx1, by) = (tx, left + w - 20.0, top + h - 10.0);
+                    dc.FillRoundedRectangle(&rr(bx0, by, bx1, by + 3.0, 1.5), &brush(0.2 * a)?);
+                    dc.FillRoundedRectangle(
+                        &rr(bx0, by, bx0 + (bx1 - bx0) * frac, by + 3.0, 1.5),
+                        &brush(0.9 * a)?,
+                    );
+                }
                 let glyphs = [
                     GLYPH_PREV,
                     if now.playing { GLYPH_PAUSE } else { GLYPH_PLAY },
@@ -986,6 +1070,7 @@ impl Island {
             n_from: Cell::new(0.0),
             n_started: Cell::new(None),
             n_show: Cell::new(false),
+            pulse_started: Cell::new(None),
             provider: BarProvider::create(hwnd, name.clone()),
             name,
         }));
@@ -1107,8 +1192,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: our own window's timer.
             let _ = unsafe { KillTimer(Some(hwnd), COLLAPSE_TIMER) };
             if d.hover.replace(false) {
+                d.update_progress_timer();
                 d.morph();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PROGRESS_TIMER => {
+            let _ = d.draw();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == NOTIF_TIMER => {
@@ -1181,6 +1271,21 @@ mod tests {
                 assert!(r.0 >= 0.0 && r.2 <= EXPANDED.0 && r.3 <= EXPANDED.1 + TOP_GAP);
             }
         }
+    }
+
+    #[test]
+    fn pulse_swells_then_settles() {
+        assert_eq!(pulse(0.0), 0.0);
+        assert!((pulse(0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(pulse(1.0), 0.0);
+        assert_eq!(pulse(-0.1), 0.0);
+    }
+
+    #[test]
+    fn progress_fraction_is_clamped() {
+        assert_eq!(progress(0, 0), 0.0);
+        assert_eq!(progress(30_000, 120_000), 0.25);
+        assert_eq!(progress(999_999, 120_000), 1.0);
     }
 
     #[test]

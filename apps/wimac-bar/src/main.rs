@@ -298,6 +298,7 @@ mod app {
                         playing: true,
                         art: None,
                         source: String::new(),
+                        ..Default::default()
                     });
                 i.set_media(demo.clone().or_else(|| media.now_playing()));
                 if demo.is_some() && std::env::var_os("WIMAC_ISLAND_EXPANDED").is_some() {
