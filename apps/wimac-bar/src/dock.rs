@@ -148,8 +148,13 @@ pub fn merge(pinned: Vec<DockItem>, running: &[RunningApp]) -> Vec<DockItem> {
         let key = path_key(&r.path);
         if !out.iter().any(|i| path_key(&i.path) == key) {
             out.push(DockItem {
-                name: crate::audio::file_description(&r.path)
-                    .unwrap_or_else(|| crate::audio::app_name_from_path(&r.path)),
+                name: if crate::apps_index::is_apps_folder_path(&r.path) {
+                    crate::apps_index::shell_display_name(&r.path)
+                        .unwrap_or_else(|| "App".to_string())
+                } else {
+                    crate::audio::file_description(&r.path)
+                        .unwrap_or_else(|| crate::audio::app_name_from_path(&r.path))
+                },
                 path: r.path.clone(),
                 window: Some(r.window),
             });
@@ -279,15 +284,22 @@ pub fn resolve_items(pinned: &[String], customized: bool) -> Vec<DockItem> {
     };
     let mut out: Vec<DockItem> = Vec::new();
     for p in paths {
-        if !Path::new(p).is_file() {
+        let name = if crate::apps_index::is_apps_folder_path(p) {
+            // Store app or other Apps-folder entry: the shell knows its name.
+            match crate::apps_index::shell_display_name(p) {
+                Some(n) => n,
+                None => continue, // uninstalled
+            }
+        } else if !Path::new(p).is_file() {
             continue;
-        }
-        let name = crate::audio::file_description(p).unwrap_or_else(|| {
-            Path::new(p)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
+        } else {
+            crate::audio::file_description(p).unwrap_or_else(|| {
+                Path::new(p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+        };
         if !name.is_empty() && !out.iter().any(|o| o.name == name) {
             out.push(DockItem {
                 name,

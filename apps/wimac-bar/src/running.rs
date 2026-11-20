@@ -5,14 +5,18 @@
 //! `SetWinEventHook` (no injection): the hook only posts
 //! [`WM_APP_WINDOWS`] to the UI thread, which debounces and re-enumerates.
 //!
-//! Limitation: Store (UWP) apps are hosted by `ApplicationFrameHost.exe` and
-//! are not matched yet.
+//! Store (UWP) apps are hosted by `ApplicationFrameHost.exe`; their windows
+//! are identified by AppUserModelID as `shell:AppsFolder\\<id>` paths.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow,
@@ -46,8 +50,24 @@ const SKIP_CLASSES: [&str; 4] = [
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
 ];
-/// Host processes whose windows belong to other apps (not matched yet).
-const SKIP_EXES: [&str; 1] = ["applicationframehost.exe"];
+/// Host process of Store (UWP) app windows; such windows are identified by
+/// their AppUserModelID instead of the executable.
+const FRAME_HOST: &str = "applicationframehost.exe";
+
+/// The AppUserModelID of a window, if it declares one (documented
+/// `SHGetPropertyStoreForWindow` + `PKEY_AppUserModel_ID`).
+fn window_aumid(hwnd: HWND) -> Option<String> {
+    // SAFETY: read-only property store of a window; the string from
+    // PropVariantToStringAlloc is freed exactly once.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let p = PropVariantToStringAlloc(&value).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    }
+}
 
 fn is_app_window(hwnd: HWND) -> bool {
     // SAFETY: every call only reads properties of a window handle supplied by
@@ -91,7 +111,13 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
             && let Some(path) = crate::audio::process_path(pid)
         {
             let exe = path.rsplit('\\').next().unwrap_or("").to_lowercase();
-            if !SKIP_EXES.contains(&exe.as_str()) {
+            let path = if exe == FRAME_HOST {
+                // Store app: launchable through the Apps folder by its id.
+                window_aumid(hwnd).map(|id| format!("{}{id}", crate::apps_index::APPS_FOLDER))
+            } else {
+                Some(path)
+            };
+            if let Some(path) = path {
                 out.push(RunningApp {
                     path,
                     window: hwnd.0 as isize,
@@ -239,5 +265,16 @@ mod tests {
         let apps = running_apps();
         let keys: std::collections::HashSet<_> = apps.iter().map(|a| path_key(&a.path)).collect();
         assert_eq!(keys.len(), apps.len(), "one entry per executable");
+    }
+}
+
+#[cfg(test)]
+mod live_store_probe {
+    #[test]
+    #[ignore = "diagnostic: prints running apps"]
+    fn print_running_apps() {
+        for a in super::running_apps() {
+            eprintln!("RUNNING {}", a.path);
+        }
     }
 }

@@ -13,7 +13,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
 };
 
 /// One installed app.
@@ -120,6 +121,19 @@ pub fn enumerate() -> Vec<AppEntry> {
     out
 }
 
+/// Pure: is this a launchable Apps-folder path?
+pub fn is_apps_folder_path(path: &str) -> bool {
+    path.len() > APPS_FOLDER.len() && path[..APPS_FOLDER.len()].eq_ignore_ascii_case(APPS_FOLDER)
+}
+
+/// Display name of an Apps-folder (or any shell) path, e.g. "Calculator".
+pub fn shell_display_name(path: &str) -> Option<String> {
+    let wide = windows_core::HSTRING::from(path);
+    // SAFETY: valid path; COM is initialised on the calling (UI) thread.
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(&wide, None::<&IBindCtx>).ok()? };
+    display_name(&item, SIGDN_NORMALDISPLAY).filter(|n| !n.is_empty())
+}
+
 /// The app list, filled in by a background thread.
 #[derive(Clone, Default)]
 pub struct AppIndex {
@@ -162,6 +176,16 @@ mod tests {
             name: name.into(),
             path: format!("{APPS_FOLDER}{name}"),
         }
+    }
+
+    #[test]
+    fn recognises_apps_folder_paths() {
+        assert!(is_apps_folder_path(
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
+        assert!(is_apps_folder_path(r"SHELL:appsfolder\x"));
+        assert!(!is_apps_folder_path(r"shell:AppsFolder\"));
+        assert!(!is_apps_folder_path(r"C:\Windows\notepad.exe"));
     }
 
     #[test]
