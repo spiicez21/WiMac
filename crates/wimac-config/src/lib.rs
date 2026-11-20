@@ -98,6 +98,8 @@ pub struct Dock {
     /// `false` until the user edits pins: an uncustomised, empty list means
     /// the built-in defaults; once customised, empty really means no pins.
     pub customized: bool,
+    /// When the dock slides out of the way.
+    pub auto_hide: AutoHide,
 }
 
 impl Default for Dock {
@@ -106,8 +108,22 @@ impl Default for Dock {
             enabled: true,
             pinned: Vec::new(),
             customized: false,
+            auto_hide: AutoHide::default(),
         }
     }
+}
+
+/// Dock auto-hide behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoHide {
+    /// Hide only while a window overlaps the dock.
+    #[default]
+    Smart,
+    /// Hide unless the pointer is on it.
+    Always,
+    /// Never hide.
+    Never,
 }
 
 /// Logging settings.
@@ -316,6 +332,10 @@ mod tests {
     fn dock_section_is_optional_and_parsed() {
         let c = parse("version = 1\n").expect("parse");
         assert!(c.dock.enabled && c.dock.pinned.is_empty());
+        assert_eq!(c.dock.auto_hide, AutoHide::Smart);
+        let c = parse("version = 1\n[dock]\nauto_hide = \"always\"\n").expect("parse");
+        assert_eq!(c.dock.auto_hide, AutoHide::Always);
+        assert!(parse("version = 1\n[dock]\nauto_hide = \"sometimes\"\n").is_err());
         let c =
             parse("version = 1\n[dock]\nenabled = false\npinned = ['C:\\a.exe']\n").expect("parse");
         assert!(!c.dock.enabled);

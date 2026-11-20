@@ -11,18 +11,21 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    OBJID_WINDOW, PostMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WS_EX_TOOLWINDOW,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EnumWindows, GW_OWNER,
+    GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW,
+    PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 use windows_core::BOOL;
 
@@ -164,6 +167,56 @@ unsafe extern "system" fn collect_all(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe { collect(hwnd, data) }
 }
 
+/// Pure: do two rectangles overlap (exclusive right/bottom)?
+pub fn intersects(a: wimac_platform::Rect, b: wimac_platform::Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+unsafe extern "system" fn check_overlap(hwnd: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: `data` points at the `(Rect, bool)` owned by
+    // `any_window_overlaps` for this synchronous enumeration.
+    let state = unsafe { &mut *(data.0 as *mut (wimac_platform::Rect, bool)) };
+    let mut pid = 0u32;
+    // SAFETY: read-only queries on an enumerated window handle.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() || !is_app_window(hwnd) || IsIconic(hwnd).as_bool() {
+            return true.into();
+        }
+        // Visible bounds, without the invisible resize borders.
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            size_of::<windows::Win32::Foundation::RECT>() as u32,
+        )
+        .is_err()
+        {
+            return true.into();
+        }
+        let rect = wimac_platform::Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        if intersects(rect, state.0) {
+            state.1 = true;
+            return false.into(); // stop: one is enough
+        }
+    }
+    true.into()
+}
+
+/// Does any visible, non-minimised app window overlap `area` (screen px)?
+pub fn any_window_overlaps(area: wimac_platform::Rect) -> bool {
+    let mut state = (area, false);
+    // SAFETY: the callback only dereferences `state` during this synchronous call.
+    let _ = unsafe { EnumWindows(Some(check_overlap), LPARAM(&mut state as *mut _ as isize)) };
+    state.1
+}
+
 /// Bring an app's window to the front, restoring it if minimised.
 pub fn activate(window: isize) {
     let hwnd = HWND(window as *mut _);
@@ -214,6 +267,9 @@ impl WindowWatch {
         let ranges = [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            // For dock auto-hide: windows moving/resizing and focus changes.
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         ];
         let hooks = ranges
             .iter()
@@ -251,6 +307,22 @@ impl Drop for WindowWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangles_overlap_only_when_sharing_area() {
+        let r = |l, t, rr, b| wimac_platform::Rect {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        assert!(intersects(r(0, 0, 10, 10), r(5, 5, 15, 15)));
+        assert!(
+            !intersects(r(0, 0, 10, 10), r(10, 0, 20, 10)),
+            "touching edges"
+        );
+        assert!(!intersects(r(0, 0, 10, 10), r(0, 20, 10, 30)));
+    }
 
     #[test]
     fn path_keys_ignore_case_and_separators() {

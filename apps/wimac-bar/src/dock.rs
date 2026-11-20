@@ -33,12 +33,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostThreadMessageW, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetTimer, SetWindowLongPtrW, ShowWindow, WM_APP,
-    WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
+
+use wimac_config::AutoHide;
 
 use crate::backdrop::Backdrop;
 use crate::gfx::Gfx;
@@ -185,6 +188,26 @@ const BOUNCE_MS: f32 = 650.0;
 const FRAME_MS: u32 = 16;
 /// Animation timer id on the dock window.
 const ANIM_TIMER: usize = 1;
+/// Delay before hiding after the pointer leaves.
+const HIDE_DELAY_TIMER: usize = 2;
+const HIDE_DELAY_MS: u32 = 500;
+/// Physical pixels left visible at the screen edge while hidden.
+const REVEAL_PX: i32 = 3;
+
+/// Pure: should the dock be hidden right now?
+pub fn should_hide(mode: AutoHide, overlapped: bool, pointer_inside: bool) -> bool {
+    !pointer_inside
+        && match mode {
+            AutoHide::Never => false,
+            AutoHide::Always => true,
+            AutoHide::Smart => overlapped,
+        }
+}
+
+/// Pure: window top (px) for hide progress `t` (0 = shown, 1 = hidden).
+pub fn slide_y(shown_y: i32, hidden_y: i32, t: f32) -> i32 {
+    shown_y + ((hidden_y - shown_y) as f32 * t.clamp(0.0, 1.0)).round() as i32
+}
 
 /// Pure: the separator sits before icon `pinned` when there are both pinned
 /// and unpinned (running) apps.
@@ -334,6 +357,17 @@ struct DockData {
     /// Reduced motion: jump straight to end states, no bounce.
     reduced_motion: bool,
     owner_thread: u32,
+    auto_hide: AutoHide,
+    /// Window left and top (shown / hidden) in px.
+    x: i32,
+    shown_y: i32,
+    hidden_y: i32,
+    /// Hide progress: 0 shown, 1 hidden.
+    hide_t: Cell<f32>,
+    /// A window overlaps the dock (smart mode).
+    overlapped: Cell<bool>,
+    /// The pointer is over the dock (or its reveal strip).
+    inside: Cell<bool>,
     provider: IRawElementProviderSimple,
 }
 
@@ -489,6 +523,8 @@ impl DockData {
             for (i, v) in self.magnify.borrow_mut().iter_mut().enumerate() {
                 *v = magnify_target(i, hover);
             }
+            self.hide_t.set(self.hide_target());
+            self.place();
             let _ = self.draw();
             return;
         }
@@ -513,7 +549,39 @@ impl DockData {
             }
             settled &= b.is_none();
         }
+        let target = self.hide_target();
+        let t = ease(self.hide_t.get(), target);
+        if t != self.hide_t.get() {
+            self.hide_t.set(t);
+            self.place();
+        }
+        settled &= t == target;
         settled
+    }
+
+    fn hide_target(&self) -> f32 {
+        if should_hide(self.auto_hide, self.overlapped.get(), self.inside.get()) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Move the window to the current slide position.
+    fn place(&self) {
+        let y = slide_y(self.shown_y, self.hidden_y, self.hide_t.get());
+        // SAFETY: our own window; only the position changes.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                self.x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
     }
 
     fn launch(&self, i: usize) {
@@ -568,6 +636,8 @@ pub struct DockStyle {
     pub pinned: usize,
     /// No animation (Windows "Animation effects" off or config `motion`).
     pub reduced_motion: bool,
+    /// Auto-hide behaviour.
+    pub auto_hide: AutoHide,
 }
 
 /// The dock window. Dropping it destroys the window.
@@ -592,6 +662,7 @@ impl Dock {
             mode,
             pinned,
             reduced_motion,
+            auto_hide,
         } = style;
         let s = display.scale_factor();
         let n_items = items.len();
@@ -671,6 +742,13 @@ impl Dock {
             reduced_motion,
             // SAFETY: no preconditions.
             owner_thread: unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+            auto_hide,
+            x,
+            shown_y: y,
+            hidden_y: display.bounds.bottom - REVEAL_PX,
+            hide_t: Cell::new(0.0),
+            overlapped: Cell::new(false),
+            inside: Cell::new(false),
             provider: BarProvider::create(hwnd, name),
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
@@ -684,6 +762,8 @@ impl Dock {
                 (*data).hover.set(Some(i));
                 (*data).animate();
             }
+            (*data).hide_t.set((*data).hide_target());
+            (*data).place();
             (*data).draw()?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             // Test hook for screenshots: open icon N's menu at startup.
@@ -729,6 +809,33 @@ impl Dock {
         }
     }
 
+    /// Tell the dock whether a window overlaps it (smart auto-hide).
+    pub fn set_overlapped(&self, overlapped: bool) {
+        // SAFETY: `data` is valid while the dock lives.
+        if let Some(d) = unsafe { self.data.as_ref() }
+            && d.overlapped.replace(overlapped) != overlapped
+        {
+            d.animate();
+        }
+    }
+
+    /// The dock's area when shown (screen px), for the overlap test.
+    pub fn shown_rect(&self) -> wimac_platform::Rect {
+        // SAFETY: `data` is valid while the dock lives.
+        let Some(d) = (unsafe { self.data.as_ref() }) else {
+            return wimac_platform::Rect::default();
+        };
+        let mut r = windows::Win32::Foundation::RECT::default();
+        // SAFETY: valid window and out-pointer.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        wimac_platform::Rect {
+            left: r.left,
+            top: d.shown_y,
+            right: r.right,
+            bottom: d.shown_y + (r.bottom - r.top),
+        }
+    }
+
     /// Show or hide the dock (hidden while a full-screen app is in front).
     pub fn set_visible(&self, visible: bool) {
         // SAFETY: our own window.
@@ -769,6 +876,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &d.provider) }
         }
         WM_MOUSEMOVE => {
+            if !d.inside.replace(true) {
+                // SAFETY: cancel a pending delayed hide on our own window.
+                let _ = unsafe { KillTimer(Some(hwnd), HIDE_DELAY_TIMER) };
+                d.animate();
+            }
             if !d.tracking.replace(true) {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -789,9 +901,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSELEAVE => {
             d.tracking.set(false);
+            d.inside.set(false);
             if d.hover.take().is_some() {
                 d.animate();
             }
+            // Hide again after a short pause, not instantly.
+            // SAFETY: a one-shot timer on our own window.
+            unsafe { SetTimer(Some(hwnd), HIDE_DELAY_TIMER, HIDE_DELAY_MS, None) };
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -810,6 +926,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(i) = hit(x, y, n, sep) {
                 d.request_menu(i);
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == HIDE_DELAY_TIMER => {
+            // SAFETY: our own window's timer.
+            let _ = unsafe { KillTimer(Some(hwnd), HIDE_DELAY_TIMER) };
+            d.animate();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == ANIM_TIMER => {
@@ -884,6 +1006,25 @@ mod tests {
         assert_eq!(bounce_height(0.0), 0.0);
         assert_eq!(bounce_height(BOUNCE_MS), 0.0);
         assert!(bounce_height(BOUNCE_MS / 4.0) > 0.0);
+    }
+
+    #[test]
+    fn auto_hide_rules() {
+        use AutoHide::*;
+        assert!(!should_hide(Never, true, false));
+        assert!(should_hide(Always, false, false));
+        assert!(!should_hide(Always, false, true), "pointer reveals it");
+        assert!(should_hide(Smart, true, false));
+        assert!(!should_hide(Smart, false, false), "nothing overlaps");
+        assert!(!should_hide(Smart, true, true));
+    }
+
+    #[test]
+    fn slide_interpolates_and_clamps() {
+        assert_eq!(slide_y(1500, 1597, 0.0), 1500);
+        assert_eq!(slide_y(1500, 1597, 1.0), 1597);
+        assert_eq!(slide_y(1500, 1600, 0.5), 1550);
+        assert_eq!(slide_y(1500, 1600, 2.0), 1600);
     }
 
     #[test]
