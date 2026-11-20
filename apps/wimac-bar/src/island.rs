@@ -59,7 +59,8 @@ const COLLAPSE_DELAY_MS: u32 = 300;
 const COLLAPSED: (f32, f32) = (232.0, 26.0);
 /// Expanded now-playing card.
 const EXPANDED: (f32, f32) = (380.0, 112.0);
-const TOP_GAP: f32 = 2.0;
+/// The island hangs from the screen's top edge, like a notch.
+const TOP_GAP: f32 = 0.0;
 
 const GLYPH_PREV: char = '\u{E892}';
 const GLYPH_NEXT: char = '\u{E893}';
@@ -174,7 +175,9 @@ impl IslandData {
         );
         // SAFETY: the region is handed to the window, which then owns it.
         unsafe {
-            let rgn = CreateRoundRectRgn(left, top, left + pw + 1, top + ph + 1, pr, pr);
+            // Extend above the window so the top corners are cut off flat
+            // (attached to the screen edge) and only the bottom ones round.
+            let rgn = CreateRoundRectRgn(left, top - pr, left + pw + 1, top + ph + 1, pr, pr);
             SetWindowRgn(self.hwnd, Some(rgn), true);
         }
         let _ = self.draw();
@@ -250,8 +253,9 @@ impl IslandData {
                 b: 0.0,
                 a: 1.0,
             };
+            // Rounded rect extended above the top edge: flat top, round bottom.
             dc.FillRoundedRectangle(
-                &rr(left, top, left + w, top + h, radius),
+                &rr(left, top - radius, left + w, top + h, radius),
                 &dc.CreateSolidColorBrush(&black, None)?,
             );
             let brush = |a: f32| -> Result<ID2D1SolidColorBrush> {
