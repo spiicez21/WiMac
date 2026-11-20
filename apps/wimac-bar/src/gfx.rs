@@ -33,6 +33,8 @@ pub struct Gfx {
     pub regular: IDWriteTextFormat,
     /// Segoe Fluent Icons for status glyphs.
     pub icons: IDWriteTextFormat,
+    /// Large regular text (launcher search box).
+    pub large: IDWriteTextFormat,
     dwrite: IDWriteFactory,
     _d2d: ID2D1Device,
 }
@@ -102,6 +104,11 @@ impl Gfx {
             label: make(DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             regular: make(DWRITE_FONT_WEIGHT_NORMAL)?,
             icons: make_font(w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
+            large: make_font(
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                18.0,
+            )?,
             dcomp,
             dwrite,
             _d2d: d2d,

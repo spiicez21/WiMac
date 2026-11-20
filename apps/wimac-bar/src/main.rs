@@ -10,6 +10,8 @@
 #[cfg(windows)]
 mod appbar;
 #[cfg(windows)]
+mod apps_index;
+#[cfg(windows)]
 mod audio;
 #[cfg(windows)]
 mod backdrop;
@@ -25,6 +27,8 @@ mod dock;
 mod gfx;
 #[cfg(windows)]
 mod icons;
+#[cfg(windows)]
+mod launcher;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -87,6 +91,7 @@ mod app {
     /// Hotkey ids.
     const HOTKEY_VOLUME: i32 = 1;
     const HOTKEY_CONTROL: i32 = 2;
+    const HOTKEY_LAUNCHER: i32 = 3;
     use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
     use std::rc::Rc;
@@ -221,6 +226,38 @@ mod app {
         Ok(())
     }
 
+    /// Open the launcher on the primary display.
+    fn open_launcher(
+        gfx: &Rc<Gfx>,
+        icons: &Rc<crate::icons::Icons>,
+        index: &crate::apps_index::AppIndex,
+        backdrop: Option<&crate::backdrop::Backdrop>,
+        config: &Config,
+        ui_thread: u32,
+    ) -> Option<crate::launcher::Launcher> {
+        let displays = Win32DisplayProvider.displays().ok()?;
+        let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
+        let deps = crate::launcher::LauncherDeps {
+            gfx: gfx.clone(),
+            icons: icons.clone(),
+            index: index.clone(),
+            owner_thread: ui_thread,
+        };
+        match crate::launcher::Launcher::open(deps, backdrop, displays.first()?, mode) {
+            Ok(l) => {
+                // Test hook for screenshots: type a query on open.
+                if let Ok(q) = std::env::var("WIMAC_LAUNCHER_QUERY") {
+                    l.type_text(&q);
+                }
+                Some(l)
+            }
+            Err(e) => {
+                eprintln!("wimac-bar: launcher failed: {e}");
+                None
+            }
+        }
+    }
+
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
         let status = sources.read();
         let (date, time) = clock::now_text();
@@ -288,6 +325,7 @@ mod app {
         crate::panel::register_class(hinst.into())?;
         crate::dock::register_class(hinst.into())?;
         crate::menu::register_class(hinst.into())?;
+        crate::launcher::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -298,6 +336,9 @@ mod app {
         let wifi = Rc::new(crate::wifi::Wifi::open(ui_thread));
         let audio = Rc::new(crate::audio::Audio::new()?);
         let icons = Rc::new(crate::icons::Icons::new()?);
+        // Installed apps for the launcher, indexed in the background.
+        let app_index = crate::apps_index::AppIndex::start();
+        let mut launcher: Option<crate::launcher::Launcher> = None;
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
         let backdrop = crate::backdrop::Backdrop::new().map(Rc::new);
@@ -360,6 +401,7 @@ mod app {
         for (id, key, what) in [
             (HOTKEY_VOLUME, 0x56u32, "Win+Alt+V"),
             (HOTKEY_CONTROL, 0x43, "Win+Alt+C"),
+            (HOTKEY_LAUNCHER, 0x20, "Win+Alt+Space"),
         ] {
             // SAFETY: thread-level hotkey (no window); released when the process exits.
             let registered =
@@ -369,6 +411,18 @@ mod app {
             }
         }
         let mut keyboard_open = args.focus;
+        if std::env::var("WIMAC_LAUNCHER_QUERY").is_ok() {
+            // Give the background index a moment, then open (screenshots).
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            launcher = open_launcher(
+                &gfx,
+                &icons,
+                &app_index,
+                backdrop.as_deref(),
+                &config,
+                ui_thread,
+            );
+        }
 
         let mut msg = MSG::default();
         // SAFETY: standard Win32 message loop on the thread that owns the windows.
@@ -393,6 +447,24 @@ mod app {
                         if let Some(p) = &panel {
                             p.refresh();
                         }
+                        continue;
+                    }
+                    WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_LAUNCHER => {
+                        // Toggle: a second press closes it.
+                        if launcher.take().is_none() {
+                            launcher = open_launcher(
+                                &gfx,
+                                &icons,
+                                &app_index,
+                                backdrop.as_deref(),
+                                &config,
+                                ui_thread,
+                            );
+                        }
+                        continue;
+                    }
+                    crate::launcher::WM_APP_LAUNCHER_CLOSE => {
+                        launcher = None;
                         continue;
                     }
                     WM_HOTKEY => {
