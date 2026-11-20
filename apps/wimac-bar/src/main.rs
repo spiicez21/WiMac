@@ -28,7 +28,11 @@ mod gfx;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod island;
+#[cfg(windows)]
 mod launcher;
+#[cfg(windows)]
+mod media;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -267,6 +271,45 @@ mod app {
         }
     }
 
+    /// Create the media island on the primary display.
+    fn build_island(
+        gfx: &Rc<Gfx>,
+        icons: &Rc<crate::icons::Icons>,
+        media: &Rc<crate::media::Media>,
+        config: &Config,
+    ) -> Option<crate::island::Island> {
+        let displays = Win32DisplayProvider.displays().ok()?;
+        let reduced = !theme::animations_enabled(config.appearance.motion);
+        match crate::island::Island::new(
+            gfx.clone(),
+            icons.clone(),
+            media.clone(),
+            displays.first()?,
+            reduced,
+        ) {
+            Ok(i) => {
+                // Test hook for screenshots: a sample track when nothing reports one.
+                let demo =
+                    std::env::var_os("WIMAC_ISLAND_DEMO").map(|_| crate::media::NowPlaying {
+                        title: "Midnight City".into(),
+                        artist: "M83".into(),
+                        playing: true,
+                        art: None,
+                        source: String::new(),
+                    });
+                i.set_media(demo.clone().or_else(|| media.now_playing()));
+                if demo.is_some() && std::env::var_os("WIMAC_ISLAND_EXPANDED").is_some() {
+                    i.set_expanded(true);
+                }
+                Some(i)
+            }
+            Err(e) => {
+                eprintln!("wimac-bar: island failed: {e}");
+                None
+            }
+        }
+    }
+
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
         let status = sources.read();
         let (date, time) = clock::now_text();
@@ -349,6 +392,7 @@ mod app {
         crate::menu::register_class(hinst.into())?;
         crate::launcher::register_class(hinst.into())?;
         crate::notice::register_class(hinst.into())?;
+        crate::island::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -368,6 +412,8 @@ mod app {
         let app_index = crate::apps_index::AppIndex::start();
         let mut launcher: Option<crate::launcher::Launcher> = None;
         let mut notice: Option<crate::notice::Notice> = None;
+        // Now-playing media for the island (worker thread, event-driven).
+        let media = Rc::new(crate::media::Media::start(ui_thread));
         phase("icons+index");
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
@@ -380,6 +426,7 @@ mod app {
         phase("backdrop");
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
         phase("bars");
+        let mut island = build_island(&gfx, &icons, &media, &config);
         // The dock is built right after the bar's first frame (WM_APP_BUILD_DOCK)
         // so loading its icons does not delay the bar.
         let mut dock: Option<crate::dock::Dock> = None;
@@ -768,7 +815,20 @@ mod app {
                         }
                         continue;
                     }
+                    crate::media::WM_APP_MEDIA => {
+                        if let Some(i) = &island {
+                            i.set_media(media.now_playing());
+                            // Test hook for screenshots: show the card expanded.
+                            if std::env::var_os("WIMAC_ISLAND_EXPANDED").is_some() {
+                                i.set_expanded(true);
+                            }
+                        }
+                        continue;
+                    }
                     crate::dock::WM_APP_FULLSCREEN => {
+                        if let Some(i) = &island {
+                            i.set_visible(msg.lParam.0 == 0);
+                        }
                         if let Some(d) = &dock {
                             d.set_visible(msg.lParam.0 == 0);
                         }
@@ -781,6 +841,8 @@ mod app {
                         drop(dock.take());
                         dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
                         dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+                        drop(island.take());
+                        island = build_island(&gfx, &icons, &media, &config);
                         continue;
                     }
                     _ => {}
