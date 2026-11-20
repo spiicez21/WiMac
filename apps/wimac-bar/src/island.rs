@@ -18,7 +18,8 @@ use wimac_platform::DisplayInfo;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
+    CLSID_D2D1GaussianBlur, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -92,11 +93,43 @@ pub fn content_alpha(t: f32, expanded: bool) -> f32 {
     }
 }
 
+/// Expanded artwork height (DIPs).
+const ART_H: f32 = 72.0;
+
+/// Pure: expanded artwork frame width for an image aspect (width / height):
+/// square for music, up to 16:9 for video thumbnails.
+pub fn art_frame_width(aspect: f32) -> f32 {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return ART_H;
+    }
+    (ART_H * aspect).clamp(ART_H, ART_H * 16.0 / 9.0)
+}
+
+/// Pure: source rectangle (image pixels) that fills `dest` without
+/// distortion, cropping the overflow equally from both sides ("cover").
+pub fn cover_source(image: (f32, f32), dest: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (iw, ih) = image;
+    let (dw, dh) = dest;
+    if iw <= 0.0 || ih <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+        return (0.0, 0.0, iw.max(0.0), ih.max(0.0));
+    }
+    let want = dw / dh;
+    if iw / ih > want {
+        let w = ih * want;
+        let x = (iw - w) / 2.0;
+        (x, 0.0, x + w, ih)
+    } else {
+        let h = iw / want;
+        let y = (ih - h) / 2.0;
+        (0.0, y, iw, y + h)
+    }
+}
+
 /// Pure: control hit rectangles (DIPs, window space) in the expanded card:
-/// previous, play/pause, next.
-pub fn control_rects() -> [(f32, f32, f32, f32); 3] {
-    // Expanded card spans the whole window: art (20 + 72) then a 16 DIP gap.
-    let left = 20.0 + 72.0 + 16.0;
+/// previous, play/pause, next, for an artwork frame `art_w` wide.
+pub fn control_rects(art_w: f32) -> [(f32, f32, f32, f32); 3] {
+    // Expanded card spans the whole window: art (20 + art_w) then a 16 DIP gap.
+    let left = 20.0 + art_w + 16.0;
     let y = TOP_GAP + 66.0;
     let r = |i: f32| (left + i * 44.0, y, left + i * 44.0 + 36.0, y + 32.0);
     [r(0.0), r(1.0), r(2.0)]
@@ -112,6 +145,10 @@ struct IslandData {
     reduced_motion: bool,
     now: RefCell<Option<NowPlaying>>,
     art: RefCell<Option<IWICBitmapSource>>,
+    /// Artwork width / height (1 when unknown).
+    art_aspect: Cell<f32>,
+    /// Icon of the app playing (Spotify, browser, …).
+    badge: RefCell<Option<IWICBitmapSource>>,
     /// Morph progress 0 (pill) ..= 1 (card), and the current animation.
     t: Cell<f32>,
     from: Cell<f32>,
@@ -187,10 +224,31 @@ impl IslandData {
         let art_changed =
             self.now.borrow().as_ref().map(|n| &n.art) != now.as_ref().map(|n| &n.art);
         if art_changed {
-            *self.art.borrow_mut() = now
+            let art = now
                 .as_ref()
                 .and_then(|n| n.art.as_deref())
                 .and_then(|b| self.icons.decode(b));
+            // SAFETY: valid WIC bitmap; out-pointers are locals.
+            let aspect = art.as_ref().and_then(|a| unsafe {
+                let (mut w, mut h) = (0u32, 0u32);
+                a.GetSize(&mut w, &mut h).ok()?;
+                (h > 0).then(|| w as f32 / h as f32)
+            });
+            self.art_aspect.set(aspect.unwrap_or(1.0));
+            *self.art.borrow_mut() = art;
+        }
+        let source_changed =
+            self.now.borrow().as_ref().map(|n| &n.source) != now.as_ref().map(|n| &n.source);
+        if source_changed {
+            // The playing app's icon, through the Apps folder like the launcher.
+            let px = (20.0 * self.scale()).round() as u32;
+            *self.badge.borrow_mut() =
+                now.as_ref().filter(|n| !n.source.is_empty()).and_then(|n| {
+                    self.icons.load_shell(
+                        &format!("{}{}", crate::apps_index::APPS_FOLDER, n.source),
+                        px,
+                    )
+                });
         }
         *self.name.lock().unwrap_or_else(|p| p.into_inner()) = match &now {
             Some(n) => format!(
@@ -286,7 +344,19 @@ impl IslandData {
                         layerOptions: Default::default(),
                     };
                     dc.PushLayer(&params, None);
-                    dc.DrawBitmap(&bmp, Some(&rect), 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                    // Keep the image's proportions: crop the overflow ("cover").
+                    let px = bmp.GetPixelSize();
+                    let src = cover_source(
+                        (px.width as f32, px.height as f32),
+                        (rect.right - rect.left, rect.bottom - rect.top),
+                    );
+                    let src = D2D_RECT_F {
+                        left: src.0,
+                        top: src.1,
+                        right: src.2,
+                        bottom: src.3,
+                    };
+                    dc.DrawBitmap(&bmp, Some(&rect), 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
                     dc.PopLayer();
                     // Release the geometry reference held by the parameters.
                     drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
@@ -360,14 +430,114 @@ impl IslandData {
             // Expanded contents.
             let a = content_alpha(t, true);
             if a > 0.0 {
+                // Album glow: the artwork, heavily blurred and dimmed, filling
+                // the card behind everything else.
+                if let Some(bmp) = art
+                    .as_ref()
+                    .and_then(|a| dc.CreateBitmapFromWicBitmap(a, None).ok())
+                {
+                    let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+                    blur.SetInput(0, &bmp, true);
+                    blur.SetValue(
+                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                        D2D1_PROPERTY_TYPE_FLOAT,
+                        &28.0f32.to_le_bytes(),
+                    )?;
+                    let card = dc.GetFactory()?.CreateRoundedRectangleGeometry(&rr(
+                        left,
+                        top - radius,
+                        left + w,
+                        top + h,
+                        radius,
+                    ))?;
+                    let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: D2D_RECT_F {
+                            left,
+                            top,
+                            right: left + w,
+                            bottom: top + h,
+                        },
+                        geometricMask: std::mem::ManuallyDrop::new(Some(card.into())),
+                        maskAntialiasMode:
+                            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 0.6 * a,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: Default::default(),
+                    };
+                    dc.PushLayer(&params, None);
+                    // Scale the image to cover the card, centred.
+                    let px = bmp.GetPixelSize();
+                    let k = (w / px.width.max(1) as f32).max(h / px.height.max(1) as f32) * 1.2;
+                    let (iw, ih) = (px.width as f32 * k, px.height as f32 * k);
+                    let base = Matrix3x2::translation(offset.x as f32 / s, offset.y as f32 / s);
+                    let place = Matrix3x2 {
+                        M11: k,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: k,
+                        M31: left + (w - iw) / 2.0,
+                        M32: top + (h - ih) / 2.0,
+                    };
+                    dc.SetTransform(&(place * base));
+                    dc.DrawImage(
+                        &blur.GetOutput()?,
+                        None,
+                        None,
+                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                    dc.SetTransform(&base);
+                    dc.PopLayer();
+                    drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+                    // Dim it so white text stays readable on any artwork.
+                    dc.FillRoundedRectangle(
+                        &rr(left, top - radius, left + w, top + h, radius),
+                        &dc.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 0.35 * a,
+                            },
+                            None,
+                        )?,
+                    );
+                }
+                let art_w = art_frame_width(self.art_aspect.get());
                 let art_rect = D2D_RECT_F {
                     left: left + 20.0,
                     top: top + 20.0,
-                    right: left + 92.0,
-                    bottom: top + 92.0,
+                    right: left + 20.0 + art_w,
+                    bottom: top + 20.0 + ART_H,
                 };
                 draw_art(art_rect, 12.0, a)?;
-                let tx = left + 108.0;
+                // Source app badge on the artwork's corner.
+                if let Some(badge) = self
+                    .badge
+                    .borrow()
+                    .as_ref()
+                    .and_then(|b| dc.CreateBitmapFromWicBitmap(b, None).ok())
+                {
+                    let (bx, by) = (art_rect.right - 12.0, art_rect.bottom - 12.0);
+                    dc.FillEllipse(
+                        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                            point: Vector2 { X: bx, Y: by },
+                            radiusX: 13.0,
+                            radiusY: 13.0,
+                        },
+                        &dc.CreateSolidColorBrush(&black, None)?,
+                    );
+                    dc.DrawBitmap(
+                        &badge,
+                        Some(&D2D_RECT_F { left: bx - 10.0, top: by - 10.0, right: bx + 10.0, bottom: by + 10.0 }),
+                        a,
+                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        None,
+                        None,
+                    );
+                }
+                let tx = left + 20.0 + art_w + 16.0;
                 dc.PushAxisAlignedClip(
                     &D2D_RECT_F {
                         left: tx,
@@ -403,7 +573,7 @@ impl IslandData {
                     if now.playing { GLYPH_PAUSE } else { GLYPH_PLAY },
                     GLYPH_NEXT,
                 ];
-                for (rect, glyph) in control_rects().iter().zip(glyphs) {
+                for (rect, glyph) in control_rects(art_w).iter().zip(glyphs) {
                     let (gl, gw, gh) = g.layout(&glyph.to_string(), &g.icons)?;
                     let cx = (rect.0 + rect.2) / 2.0;
                     let cy = (rect.1 + rect.3) / 2.0;
@@ -438,7 +608,10 @@ impl IslandData {
             MediaCommand::PlayPause,
             MediaCommand::Next,
         ];
-        for (r, c) in control_rects().iter().zip(cmds) {
+        for (r, c) in control_rects(art_frame_width(self.art_aspect.get()))
+            .iter()
+            .zip(cmds)
+        {
             if x >= r.0 && x < r.2 && y >= r.1 && y < r.3 {
                 self.media.command(c);
             }
@@ -528,6 +701,8 @@ impl Island {
             reduced_motion,
             now: RefCell::new(None),
             art: RefCell::new(None),
+            art_aspect: Cell::new(1.0),
+            badge: RefCell::new(None),
             t: Cell::new(0.0),
             from: Cell::new(0.0),
             started: Cell::new(None),
@@ -705,8 +880,37 @@ mod tests {
 
     #[test]
     fn controls_fit_inside_the_card() {
-        for r in control_rects() {
-            assert!(r.0 >= 0.0 && r.2 <= EXPANDED.0 && r.3 <= EXPANDED.1 + TOP_GAP);
+        for aspect in [1.0, 16.0 / 9.0] {
+            for r in control_rects(art_frame_width(aspect)) {
+                assert!(r.0 >= 0.0 && r.2 <= EXPANDED.0 && r.3 <= EXPANDED.1 + TOP_GAP);
+            }
         }
+    }
+
+    #[test]
+    fn art_frame_is_square_for_music_and_wide_for_video() {
+        assert_eq!(art_frame_width(1.0), ART_H);
+        assert_eq!(art_frame_width(16.0 / 9.0), ART_H * 16.0 / 9.0);
+        assert_eq!(art_frame_width(3.0), ART_H * 16.0 / 9.0, "capped at 16:9");
+        assert_eq!(art_frame_width(0.5), ART_H, "portrait shown square");
+        assert_eq!(art_frame_width(f32::NAN), ART_H);
+    }
+
+    #[test]
+    fn cover_crop_keeps_proportions() {
+        // 16:9 thumbnail into a square: crop the sides equally.
+        assert_eq!(
+            cover_source((1280.0, 720.0), (72.0, 72.0)),
+            (280.0, 0.0, 1000.0, 720.0)
+        );
+        // Square art into a wide frame: crop top and bottom.
+        let (l, t, r, b) = cover_source((600.0, 600.0), (128.0, 72.0));
+        assert_eq!((l, r), (0.0, 600.0));
+        assert!(((b - t) / (r - l) - 72.0 / 128.0).abs() < 1e-4);
+        // Matching aspect: no crop.
+        assert_eq!(
+            cover_source((1280.0, 720.0), (128.0, 72.0)),
+            (0.0, 0.0, 1280.0, 720.0)
+        );
     }
 }

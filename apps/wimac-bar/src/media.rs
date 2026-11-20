@@ -40,6 +40,8 @@ pub struct NowPlaying {
     pub playing: bool,
     /// Encoded album art (PNG/JPEG), if the app provides it.
     pub art: Option<Vec<u8>>,
+    /// AppUserModelID of the app playing it (e.g. Spotify, MSEdge, Chrome).
+    pub source: String,
 }
 
 /// Transport commands.
@@ -130,6 +132,10 @@ fn snapshot(session: &Session) -> Option<NowPlaying> {
         artist: props.Artist().map(|s| s.to_string()).unwrap_or_default(),
         playing,
         art: props.Thumbnail().ok().and_then(|r| read_art(&r)),
+        source: session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
     })
 }
 
