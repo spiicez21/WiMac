@@ -94,6 +94,8 @@ mod app {
     const HOTKEY_VOLUME: i32 = 1;
     const HOTKEY_CONTROL: i32 = 2;
     const HOTKEY_LAUNCHER: i32 = 3;
+    /// Thread message: build the dock (posted once, after the first frame).
+    const WM_APP_BUILD_DOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 14;
     use crate::status::{StatusSources, WM_APP_STATUS};
     use crate::{clock, theme};
     use std::rc::Rc;
@@ -277,6 +279,18 @@ mod app {
     /// Runs the message loop until quit or until `--exit-after-secs` passes.
     pub fn run() -> Result<()> {
         let start = Instant::now();
+        // WIMAC_PROFILE=1 prints how long each startup phase takes.
+        let profile = std::env::var_os("WIMAC_PROFILE").is_some();
+        let mut last = Instant::now();
+        let mut phase = |name: &str| {
+            if profile {
+                eprintln!(
+                    "profile: {name:<14} {:6.1} ms",
+                    last.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            last = Instant::now();
+        };
         let args = parse_args();
         // One bar per data directory: a second copy would stack another bar.
         let paths = args
@@ -325,6 +339,7 @@ mod app {
             })
             .map_err(to_error)?;
         let mut config = read_config(args.data_dir.clone());
+        phase("instance+cfg");
         enable_per_monitor_dpi_awareness();
         // SAFETY: querying the current module handle has no preconditions.
         let hinst = unsafe { GetModuleHandleW(None)? };
@@ -339,24 +354,44 @@ mod app {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
         // SAFETY: no preconditions.
         let ui_thread = unsafe { GetCurrentThreadId() };
+        phase("com");
         let sources = StatusSources::start(ui_thread);
+        phase("status");
         let radios = Rc::new(Radios::start(ui_thread));
+        phase("radios");
         let wifi = Rc::new(crate::wifi::Wifi::open(ui_thread));
+        phase("wifi");
         let audio = Rc::new(crate::audio::Audio::new()?);
+        phase("audio");
         let icons = Rc::new(crate::icons::Icons::new()?);
         // Installed apps for the launcher, indexed in the background.
         let app_index = crate::apps_index::AppIndex::start();
         let mut launcher: Option<crate::launcher::Launcher> = None;
         let mut notice: Option<crate::notice::Notice> = None;
+        phase("icons+index");
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
+        phase("gfx");
         let backdrop = crate::backdrop::Backdrop::new().map(Rc::new);
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
         // first deactivates and closes it) toggles instead of reopening.
         let mut last_closed: Option<(PanelKind, Instant)> = None;
+        phase("backdrop");
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
-        let mut dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+        phase("bars");
+        // The dock is built right after the bar's first frame (WM_APP_BUILD_DOCK)
+        // so loading its icons does not delay the bar.
+        let mut dock: Option<crate::dock::Dock> = None;
+        // SAFETY: plain message to our own thread.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                ui_thread,
+                WM_APP_BUILD_DOCK,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            )
+        };
         // Running-app indicators: window events are debounced by a short timer.
         let _window_watch = crate::running::WindowWatch::start(ui_thread);
         let mut windows_timer = 0usize;
@@ -636,6 +671,26 @@ mod app {
                                     d.shown_rect(),
                                 ));
                             }
+                        }
+                        continue;
+                    }
+                    WM_APP_BUILD_DOCK => {
+                        let t = Instant::now();
+                        dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                        dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+                        if profile {
+                            eprintln!(
+                                "profile: dock (deferred) {:6.1} ms",
+                                t.elapsed().as_secs_f64() * 1000.0
+                            );
+                            // Same work as a rebuild after an app opens/closes.
+                            let t = Instant::now();
+                            drop(dock.take());
+                            dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                            eprintln!(
+                                "profile: dock rebuild    {:6.1} ms",
+                                t.elapsed().as_secs_f64() * 1000.0
+                            );
                         }
                         continue;
                     }

@@ -1,0 +1,31 @@
+# WiMac performance measurements
+
+Every number here gives its method and the hardware it was measured on (see TEST_PLAN, "Performance methodology"). The numbers are measurements, not guarantees.
+
+**Hardware:** Windows 11 Home 10.0.26200, x64, 20 logical CPUs, one 2560×1600 display at 125%.
+
+## Startup of `wimac-bar` (2026-11-20)
+
+**Method:** release build, warm launch, 3 runs each, `WIMAC_PROFILE=1`, which prints the duration of each startup phase to stderr.
+
+| Phase | Time | Notes |
+|---|---|---|
+| Config, instance guard, COM, status sources, radios, Wi-Fi, audio, icon loader | ~20 ms | |
+| GPU devices (`gfx`: D3D11 → D2D → DComp) | 165–187 ms | Driver-bound, and the largest fixed cost |
+| Bars built and first frame committed | 50–56 ms | |
+| **Bar first frame** | **237–259 ms** | Before this change: 499–546 ms |
+| Dock (deferred until after the first frame) | 229–272 ms | Dominated by loading 8 shell icons from their 256 px images |
+| **Dock rebuild** (an app opens or closes) | **15–30 ms** | Before this change: ~250 ms, blocking the UI |
+
+**Changes:**
+- The dock is now built after the bar's first frame (`WM_APP_BUILD_DOCK`), so its icon loading no longer delays the bar.
+- Shell icons are cached by path and size in `Icons`. Previously every dock rebuild reloaded every icon.
+
+**Next candidates:**
+- Load dock icons off the UI thread (extract pixels on a worker thread and create the bitmaps on the UI thread).
+- Share the GPU device with the core if the core ever draws UI.
+
+## Idle
+
+- **Bar (M2):** 0 ms CPU over 10–20 s idle after warm-up (see `docs/M2_PLAN.md`).
+- **Rendering PoC (M0):** 0.010% of one core over 5 minutes (see `docs/M0_VALIDATION_REPORT.md` §6).
