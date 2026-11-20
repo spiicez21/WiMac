@@ -30,7 +30,7 @@ pub const WM_APP_MEDIA: u32 = WM_APP + 15;
 const MAX_ART: u32 = 4 * 1024 * 1024;
 
 /// What is playing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct NowPlaying {
     /// Track title.
     pub title: String,
@@ -42,6 +42,44 @@ pub struct NowPlaying {
     pub art: Option<Vec<u8>>,
     /// AppUserModelID of the app playing it (e.g. Spotify, MSEdge, Chrome).
     pub source: String,
+    /// Playback position (ms) at `captured`, and track length (ms; 0 unknown).
+    pub position_ms: u64,
+    /// Track length in ms (0 when the app does not report it).
+    pub duration_ms: u64,
+    /// When `position_ms` was measured.
+    pub captured: Option<std::time::Instant>,
+}
+
+impl NowPlaying {
+    /// Position now (ms): advanced locally while playing, capped at the end.
+    pub fn position_now(&self) -> u64 {
+        let elapsed = match (self.playing, self.captured) {
+            (true, Some(at)) => at.elapsed().as_millis() as u64,
+            _ => 0,
+        };
+        let pos = self.position_ms + elapsed;
+        if self.duration_ms > 0 {
+            pos.min(self.duration_ms)
+        } else {
+            pos
+        }
+    }
+
+    /// Same track and state, ignoring the moving timeline (avoids repainting
+    /// for every timeline report).
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && self.playing == other.playing
+            && self.art == other.art
+            && self.source == other.source
+            && self.duration_ms == other.duration_ms
+    }
+}
+
+/// Pure: FILETIME-style ticks (100 ns) to milliseconds, saturating.
+pub fn ticks_to_ms(ticks: i64) -> u64 {
+    u64::try_from(ticks / 10_000).unwrap_or(0)
 }
 
 /// Transport commands.
@@ -136,7 +174,35 @@ fn snapshot(session: &Session) -> Option<NowPlaying> {
             .SourceAppUserModelId()
             .map(|s| s.to_string())
             .unwrap_or_default(),
+        position_ms: timeline_position(session, playing),
+        duration_ms: session
+            .GetTimelineProperties()
+            .and_then(|t| t.EndTime())
+            .map(|d| ticks_to_ms(d.Duration))
+            .unwrap_or(0),
+        captured: Some(std::time::Instant::now()),
     })
+}
+
+/// Current position (ms): the app's last report plus the time since, when
+/// playing (apps report the timeline only occasionally).
+fn timeline_position(session: &Session, playing: bool) -> u64 {
+    let Ok(t) = session.GetTimelineProperties() else {
+        return 0;
+    };
+    let pos = t.Position().map(|d| ticks_to_ms(d.Duration)).unwrap_or(0);
+    if !playing {
+        return pos;
+    }
+    let updated = t.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
+    // SAFETY: no preconditions; returns the current UTC time as FILETIME.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+    if updated > 0 && now > updated {
+        pos + ticks_to_ms(now - updated)
+    } else {
+        pos
+    }
 }
 
 /// Event subscriptions on one session, removed when it changes.
@@ -226,7 +292,11 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, state: Arc<Mutex<Option<NowPlaying
         let snap = session.as_ref().and_then(snapshot);
         let changed = {
             let mut cur = state.lock().unwrap_or_else(|p| p.into_inner());
-            let changed = *cur != snap;
+            let changed = match (&*cur, &snap) {
+                (Some(a), Some(b)) => !a.same_content(b),
+                (None, None) => false,
+                _ => true,
+            };
             *cur = snap;
             changed
         };
@@ -240,6 +310,49 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, state: Arc<Mutex<Option<NowPlaying
     drop(manager);
     // SAFETY: balances CoInitializeEx; all WinRT objects are dropped.
     unsafe { CoUninitialize() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_convert_and_saturate() {
+        assert_eq!(ticks_to_ms(10_000), 1);
+        assert_eq!(ticks_to_ms(1_800_000_000), 180_000);
+        assert_eq!(ticks_to_ms(-5), 0);
+    }
+
+    #[test]
+    fn position_advances_only_while_playing_and_caps() {
+        let at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let mut n = NowPlaying {
+            position_ms: 1000,
+            duration_ms: 2500,
+            captured: Some(at),
+            playing: true,
+            ..Default::default()
+        };
+        assert_eq!(n.position_now(), 2500, "capped at the end");
+        n.duration_ms = 10_000;
+        assert!(n.position_now() >= 3000);
+        n.playing = false;
+        assert_eq!(n.position_now(), 1000);
+    }
+
+    #[test]
+    fn timeline_changes_alone_are_not_content_changes() {
+        let a = NowPlaying {
+            title: "x".into(),
+            position_ms: 1,
+            ..Default::default()
+        };
+        let b = NowPlaying {
+            position_ms: 999,
+            ..a.clone()
+        };
+        assert!(a.same_content(&b));
+    }
 }
 
 #[cfg(test)]
