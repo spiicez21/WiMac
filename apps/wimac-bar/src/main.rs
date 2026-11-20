@@ -38,6 +38,8 @@ mod menu;
 #[cfg(windows)]
 mod notice;
 #[cfg(windows)]
+mod notify;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod policy;
@@ -301,6 +303,15 @@ mod app {
                 if demo.is_some() && std::env::var_os("WIMAC_ISLAND_EXPANDED").is_some() {
                     i.set_expanded(true);
                 }
+                // Test hook for screenshots: a sample notification.
+                if std::env::var_os("WIMAC_ISLAND_NOTIF").is_some() {
+                    i.show_notification(crate::notify::Notif {
+                        app: "Discord".into(),
+                        aumid: String::new(),
+                        title: "Alex".into(),
+                        body: "Are you coming tonight?".into(),
+                    });
+                }
                 Some(i)
             }
             Err(e) => {
@@ -414,6 +425,8 @@ mod app {
         let mut notice: Option<crate::notice::Notice> = None;
         // Now-playing media for the island (worker thread, event-driven).
         let media = Rc::new(crate::media::Media::start(ui_thread));
+        // New Windows notifications for the island.
+        let notifications = crate::notify::Notifications::start(ui_thread);
         phase("icons+index");
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
@@ -812,6 +825,14 @@ mod app {
                             drop(dock.take());
                             dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
                             dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+                        }
+                        continue;
+                    }
+                    crate::notify::WM_APP_NOTIF => {
+                        while let Some(n) = notifications.next() {
+                            if let Some(i) = &island {
+                                i.show_notification(n);
+                            }
                         }
                         continue;
                     }
