@@ -55,6 +55,8 @@ mod theme;
 mod uia;
 #[cfg(windows)]
 mod wifi;
+#[cfg(windows)]
+mod windowing;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -100,6 +102,22 @@ mod app {
     const HOTKEY_VOLUME: i32 = 1;
     const HOTKEY_CONTROL: i32 = 2;
     const HOTKEY_LAUNCHER: i32 = 3;
+    /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
+    const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
+        use wimac_core::tiling::Tile;
+        [
+            (20, 0x25, "Win+Alt+Left", Some(Tile::Left)),
+            (21, 0x27, "Win+Alt+Right", Some(Tile::Right)),
+            (22, 0x26, "Win+Alt+Up", Some(Tile::Fill)),
+            (23, 0x28, "Win+Alt+Down", Some(Tile::Center)),
+            (24, 0x31, "Win+Alt+1", Some(Tile::TopLeft)),
+            (25, 0x32, "Win+Alt+2", Some(Tile::TopRight)),
+            (26, 0x33, "Win+Alt+3", Some(Tile::BottomLeft)),
+            (27, 0x34, "Win+Alt+4", Some(Tile::BottomRight)),
+            // None = move to the next display.
+            (28, 0x4E, "Win+Alt+N", None),
+        ]
+    };
     /// Thread message: build the dock (posted once, after the first frame).
     const WM_APP_BUILD_DOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 14;
     use crate::status::{StatusSources, WM_APP_STATUS};
@@ -515,6 +533,14 @@ mod app {
                 eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
             }
         }
+        for (id, key, what, _) in WINDOW_KEYS {
+            // SAFETY: thread-level hotkey (no window); released when the process exits.
+            let registered =
+                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
+            if let Err(e) = registered {
+                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
+            }
+        }
         let mut keyboard_open = args.focus;
         if let Ok(path) = std::env::var("WIMAC_TEST_LAUNCH") {
             // Test hook for screenshots: launch a (missing) path at startup.
@@ -555,6 +581,20 @@ mod app {
                         radios.refresh();
                         if let Some(p) = &panel {
                             p.refresh();
+                        }
+                        continue;
+                    }
+                    WM_HOTKEY if WINDOW_KEYS.iter().any(|k| k.0 == msg.wParam.0 as i32) => {
+                        let action = WINDOW_KEYS
+                            .iter()
+                            .find(|k| k.0 == msg.wParam.0 as i32)
+                            .and_then(|k| k.3);
+                        let result = match action {
+                            Some(tile) => crate::windowing::snap(tile),
+                            None => crate::windowing::to_next_display(),
+                        };
+                        if let Err(text) = result {
+                            crate::notice::report(text);
                         }
                         continue;
                     }
