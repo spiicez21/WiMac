@@ -207,13 +207,9 @@ impl LauncherData {
     }
 
     fn launch_selected(&self) {
-        let path = self
-            .results
-            .borrow()
-            .get(self.selected.get())
-            .map(|a| a.path.clone());
-        if let Some(p) = path {
-            crate::dock::launch_path(&p);
+        let app = self.results.borrow().get(self.selected.get()).cloned();
+        if let Some(a) = app {
+            crate::dock::launch_path(&a.name, &a.path);
             self.close();
         }
     }

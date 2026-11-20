@@ -101,13 +101,20 @@ pub fn menu_actions(pinned: bool, running: bool) -> Vec<DockAction> {
 }
 
 /// Launch an app by path (executable or shortcut).
-pub fn launch_path(path: &str) {
+///
+/// Every launch in WiMac goes through here, so a failure is always reported to
+/// the user with a notice (and logged), never only to a console.
+pub fn launch_path(name: &str, path: &str) -> bool {
     let wide = HSTRING::from(path);
     // SAFETY: valid wide strings that outlive the call; no owner window.
     let r = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWNORMAL) };
-    if r.0 as isize <= 32 {
-        eprintln!("wimac-bar: could not launch {path} ({})", r.0 as isize);
+    let code = r.0 as isize;
+    if code <= 32 {
+        eprintln!("wimac-bar: could not launch {path} ({code})");
+        crate::notice::report(crate::notice::launch_error_text(name, code));
+        return false;
     }
+    true
 }
 
 /// Thread message: a full-screen app opened (`lParam` != 0) or closed (0).
@@ -597,14 +604,11 @@ impl DockData {
         {
             *b = Some(std::time::Instant::now());
         }
-        let path = HSTRING::from(item.path.as_str());
-        // SAFETY: valid wide strings that outlive the call; no owner window.
-        let r = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
-        if r.0 as isize <= 32 {
-            eprintln!(
-                "wimac-bar: could not launch {} ({})",
-                item.name, r.0 as isize
-            );
+        if !launch_path(&item.name, &item.path)
+            && let Some(b) = self.bounce.borrow_mut().get_mut(i)
+        {
+            // No bounce for a launch that failed.
+            *b = None;
         }
     }
 }
