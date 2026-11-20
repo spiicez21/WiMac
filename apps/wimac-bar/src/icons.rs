@@ -30,6 +30,11 @@ pub fn source_size(px: u32) -> u32 {
 /// Icon loader holding one WIC factory. Create on the UI thread after COM init.
 pub struct Icons {
     wic: IWICImagingFactory,
+    /// Shell icons by (lower-cased path, pixel size). The dock is rebuilt
+    /// whenever apps open or close; without this every rebuild reloaded every
+    /// icon (~30 ms each) on the UI thread. Failures are cached too.
+    shell_cache:
+        std::cell::RefCell<std::collections::HashMap<(String, u32), Option<IWICBitmapSource>>>,
 }
 
 impl Icons {
@@ -38,7 +43,10 @@ impl Icons {
         // SAFETY: COM is initialised on this thread by the caller.
         let wic =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
-        Ok(Self { wic })
+        Ok(Self {
+            wic,
+            shell_cache: Default::default(),
+        })
     }
 
     /// The first icon of `exe_path`, `px` pixels square, as a PBGRA bitmap.
@@ -75,6 +83,16 @@ impl Icons {
     /// The shell's icon for a file (the image Explorer shows), `px` square,
     /// as a PBGRA bitmap. Gives crisp large icons, including for shortcuts.
     pub fn load_shell(&self, path: &str, px: u32) -> Option<IWICBitmapSource> {
+        let key = (path.to_lowercase(), px);
+        if let Some(hit) = self.shell_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let loaded = self.load_shell_uncached(path, px);
+        self.shell_cache.borrow_mut().insert(key, loaded.clone());
+        loaded
+    }
+
+    fn load_shell_uncached(&self, path: &str, px: u32) -> Option<IWICBitmapSource> {
         let wide = HSTRING::from(path);
         let side = source_size(px) as i32;
         // SAFETY: valid path string; the HBITMAP is deleted below once WIC has
