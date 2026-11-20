@@ -72,7 +72,8 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn is_app_window(hwnd: HWND) -> bool {
+/// A real, visible, unowned app window (not a tool window, cloaked, or shell).
+pub fn is_app_window(hwnd: HWND) -> bool {
     // SAFETY: every call only reads properties of a window handle supplied by
     // EnumWindows; a window destroyed meanwhile simply fails the checks.
     unsafe {

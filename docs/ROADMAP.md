@@ -43,11 +43,11 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** everyday app launching works without interfering with Windows taskbar.
 
 ## M4 - Window tools
-- [ ] Enumerate eligible top-level windows.
+- [x] Enumerate eligible top-level windows.
 - [ ] Focus/minimize/maximize/restore.
-- [ ] Move windows between displays.
-- [ ] Basic tiling presets.
-- [ ] Graceful handling of protected/elevated windows.
+- [x] Move windows between displays.
+- [x] Basic tiling presets.
+- [x] Graceful handling of protected/elevated windows.
 - [ ] Tests for display disconnect and window destruction races.
 
 **Exit:** window actions are reliable and limitations are documented.
