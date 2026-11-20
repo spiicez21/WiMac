@@ -4,10 +4,12 @@
 
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ, HPALETTE};
-use windows::Win32::Graphics::Imaging::WICBitmapUsePremultipliedAlpha;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
+};
+use windows::Win32::Graphics::Imaging::{
+    WICBitmapCacheOnLoad, WICBitmapUsePremultipliedAlpha, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -77,6 +79,39 @@ impl Icons {
                 )
                 .ok()?;
             converter.cast().ok()
+        }
+    }
+
+    /// Decode encoded image bytes (PNG/JPEG, e.g. album art) into a PBGRA
+    /// bitmap. Pixels are copied into a WIC bitmap, so `bytes` need not outlive
+    /// the result.
+    pub fn decode(&self, bytes: &[u8]) -> Option<IWICBitmapSource> {
+        // SAFETY: the WIC stream reads `bytes` only during this call; the
+        // final CreateBitmapFromSource copies the converted pixels.
+        unsafe {
+            let stream = self.wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeMedianCut,
+                )
+                .ok()?;
+            let copy = self
+                .wic
+                .CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
+                .ok()?;
+            copy.cast().ok()
         }
     }
 

@@ -21,6 +21,8 @@ windows = { workspace = true, features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "System",
