@@ -33,11 +33,11 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** stable on one and two monitor setups, including mixed DPI.
 
 ## M3 - Dock and launcher
-- [ ] Pinned app model.
-- [ ] Running app indicators.
-- [ ] Launch from Start Menu shortcuts.
-- [ ] Search and keyboard navigation.
-- [ ] Dock placement and auto-hide policy.
+- [x] Pinned app model.
+- [x] Running app indicators.
+- [x] Launch from Start Menu shortcuts.
+- [x] Search and keyboard navigation.
+- [x] Dock placement and auto-hide policy.
 - [ ] App launch error reporting.
 
 **Exit:** everyday app launching works without interfering with Windows taskbar.

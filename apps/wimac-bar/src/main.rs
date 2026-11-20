@@ -174,7 +174,7 @@ mod app {
         let displays = Win32DisplayProvider.displays().ok()?;
         let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
         let reduced_motion = !theme::animations_enabled(config.appearance.motion);
-        match crate::dock::Dock::new(
+        let dock = crate::dock::Dock::new(
             gfx.clone(),
             icons,
             backdrop,
@@ -184,9 +184,14 @@ mod app {
                 mode,
                 pinned,
                 reduced_motion,
+                auto_hide: config.dock.auto_hide,
             },
-        ) {
-            Ok(d) => Some(d),
+        );
+        match dock {
+            Ok(d) => {
+                d.set_overlapped(crate::running::any_window_overlaps(d.shown_rect()));
+                Some(d)
+            }
             Err(e) => {
                 eprintln!("wimac-bar: dock failed: {e}");
                 None
@@ -583,6 +588,11 @@ mod app {
                             } else if let Some(d) = &dock {
                                 // Same layout: refresh window handles for clicks.
                                 d.set_items_windows(&items);
+                            }
+                            if let Some(d) = &dock {
+                                d.set_overlapped(crate::running::any_window_overlaps(
+                                    d.shown_rect(),
+                                ));
                             }
                         }
                         continue;
