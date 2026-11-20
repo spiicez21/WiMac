@@ -38,7 +38,7 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 - [x] Launch from Start Menu shortcuts.
 - [x] Search and keyboard navigation.
 - [x] Dock placement and auto-hide policy.
-- [ ] App launch error reporting.
+- [x] App launch error reporting.
 
 **Exit:** everyday app launching works without interfering with Windows taskbar.
 

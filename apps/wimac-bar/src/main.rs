@@ -32,6 +32,8 @@ mod launcher;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod notice;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod policy;
@@ -331,6 +333,7 @@ mod app {
         crate::dock::register_class(hinst.into())?;
         crate::menu::register_class(hinst.into())?;
         crate::launcher::register_class(hinst.into())?;
+        crate::notice::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -344,6 +347,7 @@ mod app {
         // Installed apps for the launcher, indexed in the background.
         let app_index = crate::apps_index::AppIndex::start();
         let mut launcher: Option<crate::launcher::Launcher> = None;
+        let mut notice: Option<crate::notice::Notice> = None;
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
         let backdrop = crate::backdrop::Backdrop::new().map(Rc::new);
@@ -416,6 +420,10 @@ mod app {
             }
         }
         let mut keyboard_open = args.focus;
+        if let Ok(path) = std::env::var("WIMAC_TEST_LAUNCH") {
+            // Test hook for screenshots: launch a (missing) path at startup.
+            crate::dock::launch_path("Test app", &path);
+        }
         if std::env::var("WIMAC_LAUNCHER_QUERY").is_ok() {
             // Give the background index a moment, then open (screenshots).
             std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -465,6 +473,40 @@ mod app {
                                 &config,
                                 ui_thread,
                             );
+                        }
+                        continue;
+                    }
+                    crate::notice::WM_APP_NOTICE => {
+                        // Newest notice replaces any visible one.
+                        while let Some(text) = crate::notice::next() {
+                            notice = None;
+                            let Some(display) = Win32DisplayProvider
+                                .displays()
+                                .ok()
+                                .and_then(|ds| ds.into_iter().next())
+                            else {
+                                continue;
+                            };
+                            let mode = theme::resolve(
+                                config.appearance.theme,
+                                theme::system_uses_light_theme(),
+                            );
+                            match crate::notice::Notice::show(
+                                gfx.clone(),
+                                backdrop.as_deref(),
+                                &display,
+                                mode,
+                                text,
+                            ) {
+                                Ok(n) => notice = Some(n),
+                                Err(e) => eprintln!("wimac-bar: notice failed: {e}"),
+                            }
+                        }
+                        continue;
+                    }
+                    crate::notice::WM_APP_NOTICE_CLOSE => {
+                        if notice.as_ref().is_some_and(|n| n.is(msg.wParam.0)) {
+                            notice = None;
                         }
                         continue;
                     }
@@ -646,7 +688,7 @@ mod app {
                         let key = crate::running::path_key(&item.path);
                         let pins_changed = match action {
                             DockAction::Open | DockAction::NewWindow => {
-                                crate::dock::launch_path(&item.path);
+                                crate::dock::launch_path(&item.name, &item.path);
                                 false
                             }
                             DockAction::Quit => {
