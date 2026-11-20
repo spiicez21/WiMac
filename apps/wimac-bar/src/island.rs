@@ -25,7 +25,9 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompos
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_OR, SetWindowRgn,
+};
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, UiaReturnRawElementProvider, UiaRootObjectId,
@@ -62,6 +64,39 @@ const COLLAPSED: (f32, f32) = (232.0, 26.0);
 const EXPANDED: (f32, f32) = (380.0, 112.0);
 /// The island hangs from the screen's top edge, like a notch.
 const TOP_GAP: f32 = 0.0;
+/// Window width: room for the player and a notification side by side.
+const WINDOW_W: f32 = 720.0;
+/// Notification pill size and corner radius.
+const NOTIF: (f32, f32) = (320.0, 46.0);
+const NOTIF_R: f32 = 16.0;
+/// Gap between the player and the notification pill.
+const GROUP_GAP: f32 = 8.0;
+const NOTIF_TIMER: usize = 3;
+/// How long a notification stays.
+pub const NOTIF_MS: u32 = 5000;
+
+/// A pill on screen: `(left, width, height)` in DIPs.
+type Span = (f32, f32, f32);
+
+/// Pure: left edges (DIPs) of the player and notification pills, and the
+/// notification's visible width, centred as a group. `player_w` is `None`
+/// when nothing plays; `n` is the notification's show progress (0..=1): the
+/// notification grows out from the player's side and pushes it aside.
+pub fn group(player_w: Option<f32>, n: f32) -> (f32, f32, f32) {
+    let n = n.clamp(0.0, 1.0);
+    let nw = NOTIF.0 * n;
+    match player_w {
+        Some(pw) => {
+            let total = pw + (GROUP_GAP + NOTIF.0) * n;
+            let start = (WINDOW_W - total) / 2.0;
+            (start, start + pw + GROUP_GAP * n, nw)
+        }
+        None => {
+            let left = (WINDOW_W - nw) / 2.0;
+            (left, left, nw)
+        }
+    }
+}
 
 const GLYPH_PREV: char = '\u{E892}';
 const GLYPH_NEXT: char = '\u{E893}';
@@ -155,6 +190,14 @@ struct IslandData {
     started: Cell<Option<Instant>>,
     hover: Cell<bool>,
     tracking: Cell<bool>,
+    /// Notification shown beside (or instead of) the player.
+    notif: RefCell<Option<crate::notify::Notif>>,
+    notif_icon: RefCell<Option<IWICBitmapSource>>,
+    /// Notification show progress 0..=1 and its animation.
+    n_t: Cell<f32>,
+    n_from: Cell<f32>,
+    n_started: Cell<Option<Instant>>,
+    n_show: Cell<bool>,
     name: Arc<Mutex<String>>,
     provider: IRawElementProviderSimple,
 }
@@ -168,54 +211,177 @@ impl IslandData {
         if self.hover.get() { 1.0 } else { 0.0 }
     }
 
-    /// Start morphing toward the hover state.
+    fn ensure_timer(&self, was_running: bool) {
+        if !was_running {
+            // SAFETY: a frame timer on our own window; killed when settled.
+            unsafe { SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, None) };
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.started.get().is_some() || self.n_started.get().is_some()
+    }
+
+    /// Start morphing the player toward the hover state.
     fn morph(&self) {
         if self.reduced_motion {
             self.t.set(self.target());
             self.apply();
             return;
         }
+        let was = self.running();
         self.from.set(self.t.get());
-        if self.started.replace(Some(Instant::now())).is_none() {
-            // SAFETY: a frame timer on our own window; killed when settled.
-            unsafe { SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, None) };
-        }
+        self.started.set(Some(Instant::now()));
+        self.ensure_timer(was);
     }
 
-    /// Advance the morph; returns true when finished.
-    fn step(&self) -> bool {
-        let Some(start) = self.started.get() else {
-            return true;
-        };
-        let p = start.elapsed().as_secs_f32() * 1000.0 / MORPH_MS;
-        let (from, to) = (self.from.get(), self.target());
-        self.t.set(from + (to - from) * ease_out_cubic(p));
-        self.apply();
-        if p >= 1.0 {
-            self.t.set(to);
-            self.started.set(None);
-            return true;
+    /// Start showing or hiding the notification pill.
+    fn notif_morph(&self) {
+        let to = if self.n_show.get() { 1.0 } else { 0.0 };
+        if self.reduced_motion {
+            self.n_t.set(to);
+            if to == 0.0 {
+                *self.notif.borrow_mut() = None;
+            }
+            self.refresh_visibility();
+            self.apply();
+            return;
         }
-        false
+        let was = self.running();
+        self.n_from.set(self.n_t.get());
+        self.n_started.set(Some(Instant::now()));
+        self.refresh_visibility();
+        self.ensure_timer(was);
+    }
+
+    /// Advance both animations; returns true when everything has settled.
+    fn step(&self) -> bool {
+        let mut done = true;
+        if let Some(start) = self.started.get() {
+            let p = start.elapsed().as_secs_f32() * 1000.0 / MORPH_MS;
+            let (from, to) = (self.from.get(), self.target());
+            self.t.set(from + (to - from) * ease_out_cubic(p));
+            if p >= 1.0 {
+                self.t.set(to);
+                self.started.set(None);
+            } else {
+                done = false;
+            }
+        }
+        if let Some(start) = self.n_started.get() {
+            let p = start.elapsed().as_secs_f32() * 1000.0 / MORPH_MS;
+            let to = if self.n_show.get() { 1.0 } else { 0.0 };
+            let from = self.n_from.get();
+            self.n_t.set(from + (to - from) * ease_out_cubic(p));
+            if p >= 1.0 {
+                self.n_t.set(to);
+                self.n_started.set(None);
+                if to == 0.0 {
+                    *self.notif.borrow_mut() = None;
+                    self.refresh_visibility();
+                }
+            } else {
+                done = false;
+            }
+        }
+        self.apply();
+        done
+    }
+
+    /// Show the window while something plays or a notification is up.
+    fn refresh_visibility(&self) {
+        let visible = self.now.borrow().is_some() || self.notif.borrow().is_some();
+        // SAFETY: our own window.
+        let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    }
+
+    /// Notification progress as seen on screen: it steps aside while the
+    /// player card is expanded.
+    fn notif_visible(&self) -> f32 {
+        if self.notif.borrow().is_none() {
+            return 0.0;
+        }
+        self.n_t.get() * (1.0 - self.t.get())
+    }
+
+    /// Current pill rectangles (DIPs): player, notification.
+    fn rects(&self) -> (Option<Span>, Option<Span>) {
+        let (w, h, _) = pill(self.t.get());
+        let has_player = self.now.borrow().is_some();
+        let nv = self.notif_visible();
+        let (pl, nl, nw) = group(has_player.then_some(w), nv);
+        (
+            has_player.then_some((pl, w, h)),
+            (nv > 0.0).then_some((nl, nw, NOTIF.1)),
+        )
+    }
+
+    fn show_notification(&self, n: crate::notify::Notif) {
+        let px = (24.0 * self.scale()).round() as u32;
+        *self.notif_icon.borrow_mut() = (!n.aumid.is_empty())
+            .then(|| {
+                self.icons.load_shell(
+                    &format!("{}{}", crate::apps_index::APPS_FOLDER, n.aumid),
+                    px,
+                )
+            })
+            .flatten();
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) =
+            format!("Notification from {}: {}. {}", n.app, n.title, n.body);
+        *self.notif.borrow_mut() = Some(n);
+        self.n_show.set(true);
+        // SAFETY: restart the dismiss timer on our own window.
+        unsafe { SetTimer(Some(self.hwnd), NOTIF_TIMER, NOTIF_MS, None) };
+        self.notif_morph();
+        // SAFETY: valid provider; live-region change so screen readers speak it.
+        let _ = unsafe {
+            windows::Win32::UI::Accessibility::UiaRaiseAutomationEvent(
+                &self.provider,
+                windows::Win32::UI::Accessibility::UIA_LiveRegionChangedEventId,
+            )
+        };
+    }
+
+    fn dismiss_notification(&self) {
+        // SAFETY: our own window's timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), NOTIF_TIMER) };
+        if self.n_show.replace(false) {
+            self.notif_morph();
+        }
     }
 
     /// Clip the window to the current pill and redraw.
     fn apply(&self) {
         let s = self.scale();
-        let (w, h, r) = pill(self.t.get());
-        let left = ((EXPANDED.0 - w) / 2.0 * s).round() as i32;
-        let top = (TOP_GAP * s).round() as i32;
-        let (pw, ph, pr) = (
-            (w * s).round() as i32,
-            (h * s).round() as i32,
-            (2.0 * r * s).round() as i32,
-        );
-        // SAFETY: the region is handed to the window, which then owns it.
+        let (_, _, r) = pill(self.t.get());
+        let (player, notif) = self.rects();
+        let px = |v: f32| (v * s).round() as i32;
+        let top = px(TOP_GAP);
+        // Extend above the window so the top corners are cut off flat
+        // (attached to the screen edge) and only the bottom ones round.
+        let shape = |left: f32, w: f32, h: f32, rad: f32| {
+            let d = px(2.0 * rad);
+            // SAFETY: creates a region we own until handed to the window.
+            unsafe {
+                CreateRoundRectRgn(px(left), top - d, px(left + w) + 1, top + px(h) + 1, d, d)
+            }
+        };
+        // SAFETY: the combined region is handed to the window, which then owns
+        // it; the source regions are deleted after combining.
         unsafe {
-            // Extend above the window so the top corners are cut off flat
-            // (attached to the screen edge) and only the bottom ones round.
-            let rgn = CreateRoundRectRgn(left, top - pr, left + pw + 1, top + ph + 1, pr, pr);
-            SetWindowRgn(self.hwnd, Some(rgn), true);
+            let region = CreateRectRgn(0, 0, 0, 0);
+            for (l, w, h, rad) in [
+                player.map(|(l, w, h)| (l, w, h, r)),
+                notif.map(|(l, w, h)| (l, w, h, NOTIF_R)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let part = shape(l, w, h, rad);
+                CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
+                let _ = DeleteObject(HGDIOBJ(part.0));
+            }
+            SetWindowRgn(self.hwnd, Some(region), true);
         }
         let _ = self.draw();
     }
@@ -263,10 +429,8 @@ impl IslandData {
             ),
             None => "Nothing playing".into(),
         };
-        let visible = now.is_some();
         *self.now.borrow_mut() = now;
-        // SAFETY: our own window.
-        let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        self.refresh_visibility();
         self.apply();
     }
 
@@ -275,7 +439,9 @@ impl IslandData {
         let g = &self.gfx;
         let t = self.t.get();
         let (w, h, radius) = pill(t);
-        let left = (EXPANDED.0 - w) / 2.0;
+        let (player_rect, notif_rect) = self.rects();
+        let has_player = player_rect.is_some();
+        let left = player_rect.map(|p| p.0).unwrap_or(0.0);
         let top = TOP_GAP;
         let now = self.now.borrow().clone().unwrap_or_default();
         let white = D2D1_COLOR_F {
@@ -312,10 +478,12 @@ impl IslandData {
                 a: 1.0,
             };
             // Rounded rect extended above the top edge: flat top, round bottom.
-            dc.FillRoundedRectangle(
-                &rr(left, top - radius, left + w, top + h, radius),
-                &dc.CreateSolidColorBrush(&black, None)?,
-            );
+            if has_player {
+                dc.FillRoundedRectangle(
+                    &rr(left, top - radius, left + w, top + h, radius),
+                    &dc.CreateSolidColorBrush(&black, None)?,
+                );
+            }
             let brush = |a: f32| -> Result<ID2D1SolidColorBrush> {
                 dc.CreateSolidColorBrush(&D2D1_COLOR_F { a, ..white }, None)
             };
@@ -371,7 +539,7 @@ impl IslandData {
 
             // Compact contents.
             let a = content_alpha(t, false);
-            if a > 0.0 {
+            if has_player && a > 0.0 {
                 let cy = top + h / 2.0;
                 draw_art(
                     D2D_RECT_F {
@@ -429,7 +597,7 @@ impl IslandData {
 
             // Expanded contents.
             let a = content_alpha(t, true);
-            if a > 0.0 {
+            if has_player && a > 0.0 {
                 // Album glow: the artwork, heavily blurred and dimmed, filling
                 // the card behind everything else.
                 if let Some(bmp) = art
@@ -575,7 +743,8 @@ impl IslandData {
                 ];
                 for (rect, glyph) in control_rects(art_w).iter().zip(glyphs) {
                     let (gl, gw, gh) = g.layout(&glyph.to_string(), &g.icons)?;
-                    let cx = (rect.0 + rect.2) / 2.0;
+                    // Control rects are relative to the card's left edge.
+                    let cx = left + (rect.0 + rect.2) / 2.0;
                     let cy = (rect.1 + rect.3) / 2.0;
                     // Draw the glyph 1.4x for comfortable targets.
                     let old = Matrix3x2::translation(offset.x as f32 / s, offset.y as f32 / s);
@@ -594,12 +763,115 @@ impl IslandData {
                     dc.SetTransform(&old);
                 }
             }
+            // Notification pill: app icon, "App · Title", body.
+            if let (Some((nl, nw, nh)), Some(n)) = (notif_rect, self.notif.borrow().clone()) {
+                dc.FillRoundedRectangle(
+                    &rr(nl, top - NOTIF_R, nl + nw, top + nh, NOTIF_R),
+                    &dc.CreateSolidColorBrush(&black, None)?,
+                );
+                // Contents fade in once the pill has mostly grown.
+                let ca = ((self.notif_visible() - 0.5) * 2.0).clamp(0.0, 1.0);
+                if ca > 0.0 {
+                    dc.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: nl,
+                            top,
+                            right: nl + nw,
+                            bottom: top + nh,
+                        },
+                        Default::default(),
+                    );
+                    let icon_rect = D2D_RECT_F {
+                        left: nl + 12.0,
+                        top: top + (nh - 24.0) / 2.0,
+                        right: nl + 36.0,
+                        bottom: top + (nh + 24.0) / 2.0,
+                    };
+                    match self
+                        .notif_icon
+                        .borrow()
+                        .as_ref()
+                        .and_then(|i| dc.CreateBitmapFromWicBitmap(i, None).ok())
+                    {
+                        Some(bmp) => dc.DrawBitmap(
+                            &bmp,
+                            Some(&icon_rect),
+                            ca,
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        ),
+                        None => dc.FillRoundedRectangle(
+                            &rr(icon_rect.left, icon_rect.top, icon_rect.right, icon_rect.bottom, 6.0),
+                            &brush(0.2 * ca)?,
+                        ),
+                    }
+                    let tx = nl + 46.0;
+                    dc.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: tx,
+                            top,
+                            right: nl + nw - 14.0,
+                            bottom: top + nh,
+                        },
+                        Default::default(),
+                    );
+                    let head = if n.app.is_empty() {
+                        n.title.clone()
+                    } else {
+                        format!("{} · {}", n.app, n.title)
+                    };
+                    let (hl, _, _) = g.layout(&head, &g.label)?;
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: tx,
+                            Y: top + 6.0,
+                        },
+                        &hl,
+                        &brush(ca)?,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    let (bl, _, _) = g.layout(&n.body, &g.regular)?;
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: tx,
+                            Y: top + 24.0,
+                        },
+                        &bl,
+                        &brush(0.7 * ca)?,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    dc.PopAxisAlignedClip();
+                    dc.PopAxisAlignedClip();
+                }
+            }
             self.surface.EndDraw()?;
         }
         self.gfx.commit()
     }
 
+    /// Which pill a point (DIPs) is over: `Some(true)` player,
+    /// `Some(false)` notification.
+    fn hit(&self, x: f32, y: f32) -> Option<bool> {
+        let (player, notif) = self.rects();
+        let inside =
+            |r: Option<Span>| r.is_some_and(|(l, w, h)| x >= l && x < l + w && y < TOP_GAP + h);
+        if inside(player) {
+            Some(true)
+        } else if inside(notif) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn click(&self, x: f32, y: f32) {
+        if self.hit(x, y) == Some(false) {
+            self.dismiss_notification();
+            return;
+        }
+        // Control rects are relative to the card's left edge.
+        let x = x - self.rects().0.map(|p| p.0).unwrap_or(0.0);
         if self.t.get() < 0.99 {
             return;
         }
@@ -655,8 +927,8 @@ impl Island {
     ) -> Result<Self> {
         let s = display.scale_factor();
         let size = (
-            (EXPANDED.0 * s).round() as i32,
-            ((EXPANDED.1 + TOP_GAP) * s).round() as i32,
+            (WINDOW_W * s).round() as i32,
+            ((EXPANDED.1.max(NOTIF.1) + TOP_GAP) * s).round() as i32,
         );
         let x = display.bounds.left + (display.bounds.width() as i32 - size.0) / 2;
         // SAFETY: class registered; valid arguments; no create params.
@@ -708,6 +980,12 @@ impl Island {
             started: Cell::new(None),
             hover: Cell::new(false),
             tracking: Cell::new(false),
+            notif: RefCell::new(None),
+            notif_icon: RefCell::new(None),
+            n_t: Cell::new(0.0),
+            n_from: Cell::new(0.0),
+            n_started: Cell::new(None),
+            n_show: Cell::new(false),
             provider: BarProvider::create(hwnd, name.clone()),
             name,
         }));
@@ -728,6 +1006,14 @@ impl Island {
         }
     }
 
+    /// Show a notification beside the player (or alone in the centre).
+    pub fn show_notification(&self, n: crate::notify::Notif) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.show_notification(n);
+        }
+    }
+
     /// Expand or collapse programmatically (tests and screenshots).
     pub fn set_expanded(&self, expanded: bool) {
         // SAFETY: `data` is valid while the island lives.
@@ -740,7 +1026,8 @@ impl Island {
     /// Hide while a full-screen app is in front.
     pub fn set_visible(&self, visible: bool) {
         // SAFETY: `data` is valid while the island lives; our own window.
-        let has_media = unsafe { self.data.as_ref() }.is_some_and(|d| d.now.borrow().is_some());
+        let has_media = unsafe { self.data.as_ref() }
+            .is_some_and(|d| d.now.borrow().is_some() || d.notif.borrow().is_some());
         // SAFETY: our own window.
         let _ = unsafe {
             ShowWindow(
@@ -791,10 +1078,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // SAFETY: valid struct for our own window.
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
-            // SAFETY: cancel a pending collapse on our own window.
-            let _ = unsafe { KillTimer(Some(hwnd), COLLAPSE_TIMER) };
-            if !d.hover.replace(true) {
-                d.morph();
+            let s = d.scale();
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / s;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+            if d.hit(x, y) == Some(true) {
+                // SAFETY: cancel a pending collapse on our own window.
+                let _ = unsafe { KillTimer(Some(hwnd), COLLAPSE_TIMER) };
+                if !d.hover.replace(true) {
+                    d.morph();
+                }
             }
             LRESULT(0)
         }
@@ -817,6 +1109,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if d.hover.replace(false) {
                 d.morph();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == NOTIF_TIMER => {
+            d.dismiss_notification();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == ANIM_TIMER => {
@@ -885,6 +1181,28 @@ mod tests {
                 assert!(r.0 >= 0.0 && r.2 <= EXPANDED.0 && r.3 <= EXPANDED.1 + TOP_GAP);
             }
         }
+    }
+
+    #[test]
+    fn group_centres_player_and_notification_together() {
+        let pw = COLLAPSED.0;
+        // Nothing to show: the player alone is centred.
+        let (pl, _, nw) = group(Some(pw), 0.0);
+        assert_eq!((pl, nw), ((WINDOW_W - pw) / 2.0, 0.0));
+        // Fully shown: both pills centred as a group, gap between them.
+        let (pl, nl, nw) = group(Some(pw), 1.0);
+        assert_eq!(nw, NOTIF.0);
+        assert_eq!(nl, pl + pw + GROUP_GAP);
+        assert!(
+            (pl - (WINDOW_W - (nl + nw))).abs() < 1e-3,
+            "symmetric margins"
+        );
+        // No media: the notification alone is centred.
+        let (_, nl, nw) = group(None, 1.0);
+        assert_eq!(nl, (WINDOW_W - nw) / 2.0);
+        // Everything fits in the window, even with the expanded card.
+        let (pl, nl, nw) = group(Some(EXPANDED.0), 1.0);
+        assert!(pl >= 0.0 && nl + nw <= WINDOW_W);
     }
 
     #[test]
