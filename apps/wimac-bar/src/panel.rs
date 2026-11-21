@@ -309,7 +309,27 @@ fn colors(mode: Mode, accent: D2D1_COLOR_F, glass: bool) -> Colors {
 
 /// The Windows accent colour (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`,
 /// stored as 0xAABBGGRR). Read only; falls back to Windows' default blue.
+/// Use `accent` (config `appearance.accent`) instead of Windows' accent;
+/// `"system"` or an invalid value clears the override.
+pub fn set_accent(accent: &str) {
+    let color = wimac_config::parse_hex_color(accent).map(|(r, g, b)| {
+        rgba(
+            (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+            1.0,
+        )
+    });
+    ACCENT_OVERRIDE.with(|a| a.set(color));
+}
+
+thread_local! {
+    /// Accent chosen in WiMac Settings, if any (UI thread only).
+    static ACCENT_OVERRIDE: Cell<Option<D2D1_COLOR_F>> = const { Cell::new(None) };
+}
+
 pub fn system_accent() -> D2D1_COLOR_F {
+    if let Some(c) = ACCENT_OVERRIDE.with(|a| a.get()) {
+        return c;
+    }
     let mut v: u32 = 0;
     let mut size = size_of::<u32>() as u32;
     // SAFETY: valid out-pointers to a u32 and its size; static names; read only.

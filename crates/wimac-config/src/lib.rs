@@ -29,6 +29,8 @@ pub struct Config {
     pub log: Log,
     /// Dock. Added within schema v1: absent sections take defaults.
     pub dock: Dock,
+    /// Media island.
+    pub island: Island,
 }
 
 impl Default for Config {
@@ -39,6 +41,7 @@ impl Default for Config {
             appearance: Appearance::default(),
             log: Log::default(),
             dock: Dock::default(),
+            island: Island::default(),
         }
     }
 }
@@ -52,13 +55,58 @@ pub struct General {
 }
 
 /// Visual settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     /// Colour theme.
     pub theme: Theme,
     /// Animation preference.
     pub motion: Motion,
+    /// Accent colour: `"system"` (Windows' accent) or `"#RRGGBB"`.
+    pub accent: String,
+    /// Frosted-glass surfaces (still off when Windows transparency is off).
+    pub transparency: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            motion: Motion::default(),
+            accent: "system".into(),
+            transparency: true,
+        }
+    }
+}
+
+/// Media island settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Island {
+    /// Show the media island.
+    pub enabled: bool,
+    /// Show new notifications in the island.
+    pub notifications: bool,
+}
+
+impl Default for Island {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notifications: true,
+        }
+    }
+}
+
+/// Pure: parse `"#RRGGBB"` into (r, g, b); `None` for anything else
+/// (including `"system"`).
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
 /// Colour theme preference.
@@ -326,6 +374,22 @@ mod tests {
         assert_eq!(c.appearance.theme, Theme::Dark);
         assert_eq!(c.appearance.motion, Motion::System);
         assert_eq!(c.log.level, LogLevel::Info);
+    }
+
+    #[test]
+    fn appearance_and_island_defaults_and_hex_colours() {
+        let c = parse("version = 1\n").expect("parse");
+        assert_eq!(c.appearance.accent, "system");
+        assert!(c.appearance.transparency && c.island.enabled && c.island.notifications);
+        let c = parse("version = 1\n[appearance]\naccent = \"#8764B8\"\ntransparency = false\n[island]\nnotifications = false\n").expect("parse");
+        assert_eq!(
+            parse_hex_color(&c.appearance.accent),
+            Some((0x87, 0x64, 0xB8))
+        );
+        assert!(!c.appearance.transparency && !c.island.notifications && c.island.enabled);
+        assert_eq!(parse_hex_color("system"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#GGGGGG"), None);
     }
 
     #[test]
