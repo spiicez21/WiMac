@@ -48,6 +48,8 @@ mod radios;
 #[cfg(windows)]
 mod running;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod status;
 #[cfg(windows)]
 mod theme;
@@ -105,6 +107,7 @@ mod app {
     const HOTKEY_MINIMISE: i32 = 30;
     const HOTKEY_RESTORE: i32 = 31;
     const HOTKEY_CYCLE: i32 = 32;
+    const HOTKEY_SETTINGS: i32 = 33;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -301,6 +304,9 @@ mod app {
         media: &Rc<crate::media::Media>,
         config: &Config,
     ) -> Option<crate::island::Island> {
+        if !config.island.enabled {
+            return None;
+        }
         let displays = Win32DisplayProvider.displays().ok()?;
         let reduced = !theme::animations_enabled(config.appearance.motion);
         match crate::island::Island::new(
@@ -340,6 +346,42 @@ mod app {
                 eprintln!("wimac-bar: island failed: {e}");
                 None
             }
+        }
+    }
+
+    /// Open WiMac Settings, or bring it to the front if it is already open.
+    fn open_or_focus_settings(
+        settings: &mut Option<crate::settings::Settings>,
+        gfx: &Rc<Gfx>,
+        backdrop: Option<&crate::backdrop::Backdrop>,
+        config: &Config,
+        paths: &Paths,
+        ui_thread: u32,
+    ) {
+        if let Some(s) = settings {
+            s.focus();
+            return;
+        }
+        let Some(display) = Win32DisplayProvider
+            .displays()
+            .ok()
+            .and_then(|d| d.into_iter().next())
+        else {
+            return;
+        };
+        let mode = theme::resolve(config.appearance.theme, theme::system_uses_light_theme());
+        match crate::settings::Settings::open(
+            gfx.clone(),
+            backdrop,
+            &display,
+            mode,
+            crate::panel::system_accent(),
+            config.clone(),
+            paths.config_file(),
+            ui_thread,
+        ) {
+            Ok(s) => *settings = Some(s),
+            Err(e) => crate::notice::report(format!("Couldn't open Settings: {e}")),
         }
     }
 
@@ -426,6 +468,7 @@ mod app {
         crate::launcher::register_class(hinst.into())?;
         crate::notice::register_class(hinst.into())?;
         crate::island::register_class(hinst.into())?;
+        crate::settings::register_class(hinst.into())?;
         // SAFETY: first COM use on this (UI) thread; STA for the audio callback
         // registration. Balanced implicitly at process exit.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
@@ -453,7 +496,14 @@ mod app {
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
         phase("gfx");
-        let backdrop = crate::backdrop::Backdrop::new().map(Rc::new);
+        crate::panel::set_accent(&config.appearance.accent);
+        let mut backdrop = config
+            .appearance
+            .transparency
+            .then(crate::backdrop::Backdrop::new)
+            .flatten()
+            .map(Rc::new);
+        let mut settings: Option<crate::settings::Settings> = None;
         let mut panel: Option<Panel> = None;
         // When and which panel last closed, so a click on its own icon (which
         // first deactivates and closes it) toggles instead of reopening.
@@ -549,6 +599,7 @@ mod app {
             (HOTKEY_MINIMISE, 0x4D, "Win+Alt+M"),
             (HOTKEY_RESTORE, 0x52, "Win+Alt+R"),
             (HOTKEY_CYCLE, 0xC0, "Win+Alt+`"),
+            (HOTKEY_SETTINGS, 0xBC, "Win+Alt+,"),
         ] {
             // SAFETY: thread-level hotkey (no window); released when the process exits.
             let registered =
@@ -558,6 +609,17 @@ mod app {
             }
         }
         let mut keyboard_open = args.focus;
+        if std::env::var_os("WIMAC_OPEN_SETTINGS").is_some() {
+            // Test hook for screenshots: open Settings at startup.
+            open_or_focus_settings(
+                &mut settings,
+                &gfx,
+                backdrop.as_deref(),
+                &config,
+                &paths,
+                ui_thread,
+            );
+        }
         if let Ok(path) = std::env::var("WIMAC_TEST_LAUNCH") {
             // Test hook for screenshots: launch a (missing) path at startup.
             crate::dock::launch_path("Test app", &path);
@@ -626,6 +688,54 @@ mod app {
                         if let Err(text) = result {
                             crate::notice::report(text);
                         }
+                        continue;
+                    }
+                    crate::settings::WM_APP_OPEN_SETTINGS => {
+                        open_or_focus_settings(
+                            &mut settings,
+                            &gfx,
+                            backdrop.as_deref(),
+                            &config,
+                            &paths,
+                            ui_thread,
+                        );
+                        continue;
+                    }
+                    WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_SETTINGS => {
+                        open_or_focus_settings(
+                            &mut settings,
+                            &gfx,
+                            backdrop.as_deref(),
+                            &config,
+                            &paths,
+                            ui_thread,
+                        );
+                        continue;
+                    }
+                    crate::settings::WM_APP_SETTINGS_CLOSE => {
+                        settings = None;
+                        continue;
+                    }
+                    crate::settings::WM_APP_CONFIG => {
+                        // Settings changed: reload and rebuild every surface.
+                        config = read_config(args.data_dir.clone());
+                        crate::panel::set_accent(&config.appearance.accent);
+                        panel = None;
+                        launcher = None;
+                        dock_menu = None;
+                        bars.clear();
+                        drop(dock.take());
+                        drop(island.take());
+                        backdrop = config
+                            .appearance
+                            .transparency
+                            .then(crate::backdrop::Backdrop::new)
+                            .flatten()
+                            .map(Rc::new);
+                        bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
+                        dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
+                        dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
+                        island = build_island(&gfx, &icons, &media, &config);
                         continue;
                     }
                     WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_LAUNCHER => {
@@ -901,6 +1011,9 @@ mod app {
                     }
                     crate::notify::WM_APP_NOTIF => {
                         while let Some(n) = notifications.next() {
+                            if !config.island.notifications {
+                                continue;
+                            }
                             if let Some(i) = &island {
                                 i.show_notification(n);
                             }

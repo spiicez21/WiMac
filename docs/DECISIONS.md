@@ -126,3 +126,19 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Cost:** A crash in the dock also restarts the bar, and the other way round.
 
 **Revisit when:** Either module has crash-rate data that justifies isolating it, or a module needs a different integrity level.
+
+## ADR-013: Settings uses WiMac's own Fluent toolkit, not WinUI 3
+**Status:** Accepted (2026-11-21). Resolves the "Settings app" question left open in ADR-007.
+
+**Decision:** WiMac Settings is a window drawn with WiMac's existing toolkit (DirectComposition, Direct2D/DirectWrite, the glass backdrop, keyboard focus and UIA names). It runs inside the `wimac-bar` UI process. Changes are saved atomically to `config.toml` and applied immediately by rebuilding the bar, dock and island. You open it with Win+Alt+, or by clicking "WiMac" in the bar.
+
+**Reason:**
+- WinUI 3 measured a 215 MB self-contained runtime, more memory and slower startup (M0 report §6), and would add C# or C++ to a Rust codebase.
+- The toolkit built for the bar and panels already covers segmented choices, switches, buttons, focus rings and screen-reader names.
+- Settings now matches the rest of WiMac and adds no runtime.
+
+**Cost:**
+- Text input controls (for example editing pinned paths) would need to be built. For now the "Configuration file → Open" button covers advanced edits.
+- No high-contrast theme yet.
+
+**Revisit when:** Settings needs rich text entry, lists or complex layouts beyond what the toolkit reasonably supports.

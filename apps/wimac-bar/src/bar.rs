@@ -55,6 +55,8 @@ const CLASS_NAME: PCWSTR = w!("WiMacBar");
 /// Clickable areas of the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Zone {
+    /// The WiMac mark and name: opens WiMac Settings.
+    Brand,
     Volume,
     Network,
     Battery,
@@ -290,7 +292,10 @@ impl Bar {
             // Status icons left of the date, 16 DIP slots, 10 DIP apart.
             let date_x = time_x - 10.0 - date_w;
             let to_px = |d: f32| (d * scale).round() as i32;
-            let mut zones = vec![(Zone::Clock, to_px(date_x - 4.0), to_px(w))];
+            let mut zones = vec![
+                (Zone::Clock, to_px(date_x - 4.0), to_px(w)),
+                (Zone::Brand, 0, to_px(PAD + 20.0 + label_w + 8.0)),
+            ];
             let mut x = date_x - 10.0;
             for (zone, (layout, iw, ih)) in &icons {
                 x -= 16.0;
@@ -437,6 +442,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some((Zone::Volume, l, r)) => open(PanelKind::Volume, l, r),
                 Some((Zone::Network | Zone::Battery, l, r)) => open(PanelKind::Control, l, r),
                 Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
+                Some((Zone::Brand, ..)) => {
+                    // SAFETY: posting to our own UI thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            d.owner_thread,
+                            crate::settings::WM_APP_OPEN_SETTINGS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
                 None => {}
             }
             return LRESULT(0);
