@@ -154,7 +154,16 @@ fn read_art(reference: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn snapshot(session: &Session) -> Option<NowPlaying> {
+/// Album art of the last track, keyed by `art_key`, so frequent playback
+/// events don't re-read the thumbnail stream.
+type ArtCache = Option<((String, String, String), Option<Vec<u8>>)>;
+
+/// Pure: identifies a track for the art cache.
+fn art_key(source: &str, title: &str, artist: &str) -> (String, String, String) {
+    (source.into(), title.into(), artist.into())
+}
+
+fn snapshot(session: &Session, cache: &mut ArtCache) -> Option<NowPlaying> {
     let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
     if title.is_empty() {
@@ -165,15 +174,26 @@ fn snapshot(session: &Session) -> Option<NowPlaying> {
         .and_then(|i| i.PlaybackStatus())
         .map(|s| s == Status::Playing)
         .unwrap_or(false);
+    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+    let source = session
+        .SourceAppUserModelId()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let key = art_key(&source, &title, &artist);
+    let art = match cache {
+        Some((k, art)) if *k == key => art.clone(),
+        _ => {
+            let art = props.Thumbnail().ok().and_then(|r| read_art(&r));
+            *cache = Some((key, art.clone()));
+            art
+        }
+    };
     Some(NowPlaying {
         title,
-        artist: props.Artist().map(|s| s.to_string()).unwrap_or_default(),
+        artist,
         playing,
-        art: props.Thumbnail().ok().and_then(|r| read_art(&r)),
-        source: session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string())
-            .unwrap_or_default(),
+        art,
+        source,
         position_ms: timeline_position(session, playing),
         duration_ms: session
             .GetTimelineProperties()
@@ -263,6 +283,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, state: Arc<Mutex<Option<NowPlaying
         }))
         .unwrap_or(0);
     let mut watch: Option<SessionWatch> = None;
+    let mut art_cache: ArtCache = None;
 
     while let Ok(msg) = rx.recv() {
         let session = manager.GetCurrentSession().ok();
@@ -289,7 +310,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, state: Arc<Mutex<Option<NowPlaying
         if !same {
             watch = session.clone().map(|s| SessionWatch::new(s, &tx));
         }
-        let snap = session.as_ref().and_then(snapshot);
+        let snap = session.as_ref().and_then(|s| snapshot(s, &mut art_cache));
         let changed = {
             let mut cur = state.lock().unwrap_or_else(|p| p.into_inner());
             let changed = match (&*cur, &snap) {
