@@ -41,10 +41,41 @@ use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 pub const WM_APP_NOTIF: u32 = WM_APP + 16;
 /// Thread message: a toast pop-up may have appeared; call [`Notifications::poke`].
 pub const WM_APP_TOAST: u32 = WM_APP + 20;
-/// Re-read interval when the change event is unavailable. Each read costs
-/// ~250 ms of CPU with ~100 notifications: 15 s keeps idle CPU near 0.5%
-/// of a core while new notifications show within 15 s.
+/// Re-read interval while the user is active, when the change event is
+/// unavailable. Each read costs ~250 ms of CPU with ~100 notifications.
 pub const FALLBACK_POLL: Duration = Duration::from_secs(15);
+/// Re-read interval once there has been no input for [`AWAY_AFTER`].
+pub const AWAY_POLL: Duration = Duration::from_secs(60);
+/// No keyboard or mouse input for this long counts as away.
+pub const AWAY_AFTER: Duration = Duration::from_secs(60);
+
+/// Pure: re-read interval for how long the user has been idle.
+pub fn poll_interval(idle: Duration) -> Duration {
+    if idle >= AWAY_AFTER {
+        AWAY_POLL
+    } else {
+        FALLBACK_POLL
+    }
+}
+
+/// Time since the last keyboard or mouse input in this session.
+fn user_idle() -> Duration {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: valid, sized out-struct.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return Duration::ZERO;
+    }
+    // SAFETY: no preconditions.
+    let now = unsafe { GetTickCount() };
+    // Both are 32-bit tick counts; wrapping_sub handles the 49-day wrap.
+    Duration::from_millis(u64::from(now.wrapping_sub(info.dwTime)))
+}
+
 /// After a pop-up, re-read once more after this delay in case the
 /// notification list was updated after the pop-up appeared.
 const RETRY: Duration = Duration::from_millis(1500);
@@ -286,7 +317,11 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
             let msg = if token.is_some() {
                 rx.recv().ok()
             } else {
-                let wait = if retry { RETRY } else { FALLBACK_POLL };
+                let wait = if retry {
+                    RETRY
+                } else {
+                    poll_interval(user_idle())
+                };
                 match rx.recv_timeout(wait) {
                     Ok(m) => Some(m),
                     Err(RecvTimeoutError::Timeout) => Some(Msg::Changed),
@@ -338,6 +373,14 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_less_often_when_the_user_is_away() {
+        assert_eq!(poll_interval(Duration::ZERO), FALLBACK_POLL);
+        assert_eq!(poll_interval(Duration::from_secs(59)), FALLBACK_POLL);
+        assert_eq!(poll_interval(AWAY_AFTER), AWAY_POLL);
+        assert_eq!(poll_interval(Duration::from_secs(3600)), AWAY_POLL);
+    }
 
     #[test]
     fn only_shell_notification_host_counts_as_toast() {

@@ -56,8 +56,9 @@ It needs a GPU and an interactive desktop, so it runs locally before merging per
 |---|---|
 | Before | 6.35 |
 | Album art cached per track (was re-read on every playback event) | 3.83 |
-| Notification re-read every 15 s instead of 3 s (each read ≈ 240 ms with 97 notifications) | 0.86 (measured with an event-only trigger; the 15 s timer adds ≈ 0.5) |
+| Notification re-read every 15 s instead of 3 s (each read ≈ 240 ms with 97 notifications) | 2.06 (15 s costs ≈ 1.6) |
+| Adaptive re-read: every 15 s while the user is active, every 60 s after 60 s without input | see baseline |
 | Dock and island off | 0.08 |
 
-- Unpackaged apps get no `NotificationChanged` event. WiMac also re-reads when a window from the shell's notification host is shown or uncloaked, but on the development machine the toast pop-up raised neither event (checked with `WIMAC_TOAST_DEBUG=1`). For now, notifications reach the island within 15 s. Next candidate: package WiMac (sparse package) to get the real change event.
+- Unpackaged apps get no `NotificationChanged` event. WiMac also re-reads when a window from the shell's notification host is shown or uncloaked, but on the development machine the toast pop-up raised neither event (checked with `WIMAC_TOAST_DEBUG=1`). For now, notifications reach the island within 15 s while you are at the PC, or within 60 s once there has been no input for a minute. Next candidate: package WiMac (sparse package) to get the real change event.
 - **First frame:** median about 530 ms under the script, 354 ms in a direct launch. GPU device creation is 226 ms of that, against 165–187 ms on 2026-11-20 (GPU busy with video playback). This is still above the 2026-11-20 figure of 237–259 ms and is an open item.
