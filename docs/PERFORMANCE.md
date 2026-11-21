@@ -48,7 +48,7 @@ pwsh scripts/perf-baseline.ps1            # check
 pwsh scripts/perf-baseline.ps1 -Update    # record new baseline values after an intended change
 ```
 
-It needs a GPU and an interactive desktop, so it runs locally before merging performance-sensitive changes, not in CI. A second bar appears on screen while it runs. Until `recorded` in `baseline.json` shows a date, the values are seeded from the 2026-11-20 measurements above, and the memory values are placeholders.
+It needs a GPU and an interactive desktop, so it runs locally before merging performance-sensitive changes, not in CI. A second bar appears on screen while it runs. Baseline recorded 2026-11-21 with music playing: first frame 490 ms, dock 175 ms, idle 0.44% of a core, working set 100 MB, private 82 MB. Do not touch the PC during the run (the idle window measures the "away" state).
 
 ### Findings while recording the baseline (2026-11-21, music playing)
 
@@ -57,7 +57,7 @@ It needs a GPU and an interactive desktop, so it runs locally before merging per
 | Before | 6.35 |
 | Album art cached per track (was re-read on every playback event) | 3.83 |
 | Notification re-read every 15 s instead of 3 s (each read ≈ 240 ms with 97 notifications) | 2.06 (15 s costs ≈ 1.6) |
-| Adaptive re-read: every 15 s while the user is active, every 60 s after 60 s without input | see baseline |
+| Adaptive re-read: every 15 s while the user is active, every 60 s after 60 s without input | **0.44** (away) |
 | Dock and island off | 0.08 |
 
 - Unpackaged apps get no `NotificationChanged` event. WiMac also re-reads when a window from the shell's notification host is shown or uncloaked, but on the development machine the toast pop-up raised neither event (checked with `WIMAC_TOAST_DEBUG=1`). For now, notifications reach the island within 15 s while you are at the PC, or within 60 s once there has been no input for a minute. Next candidate: package WiMac (sparse package) to get the real change event.

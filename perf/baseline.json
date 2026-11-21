@@ -1,11 +1,31 @@
-{
-  "recorded": "pending",
-  "hardware": "Windows 11 Home 10.0.26200, x64, 20 logical CPUs, one 2560x1600 display at 125%",
-  "metrics": {
-    "first_frame_ms": { "baseline": 260, "tolerance": 0.25, "floor": 300 },
-    "dock_deferred_ms": { "baseline": 270, "tolerance": 0.30, "floor": 350 },
-    "idle_cpu_percent": { "baseline": 0.05, "tolerance": 1.0, "floor": 1.0 },
-    "working_set_mb": { "baseline": 100, "tolerance": 0.25, "floor": 0 },
-    "private_mb": { "baseline": 60, "tolerance": 0.25, "floor": 0 }
-  }
+﻿{
+    "recorded":  "2026-11-21",
+    "hardware":  "Windows 11 Home 10.0.26200, x64, 20 logical CPUs, one 2560x1600 display at 125%",
+    "metrics":  {
+                    "first_frame_ms":  {
+                                           "baseline":  490.4,
+                                           "tolerance":  0.25,
+                                           "floor":  300
+                                       },
+                    "dock_deferred_ms":  {
+                                             "baseline":  174.6,
+                                             "tolerance":  0.30,
+                                             "floor":  350
+                                         },
+                    "idle_cpu_percent":  {
+                                             "baseline":  0.443,
+                                             "tolerance":  1.0,
+                                             "floor":  1.0
+                                         },
+                    "working_set_mb":  {
+                                           "baseline":  99.8,
+                                           "tolerance":  0.25,
+                                           "floor":  0
+                                       },
+                    "private_mb":  {
+                                       "baseline":  81.7,
+                                       "tolerance":  0.25,
+                                       "floor":  0
+                                   }
+                }
 }

@@ -10,7 +10,7 @@
 
   Startup: -Runs warm launches with WIMAC_PROFILE=1; the median of the "first
   frame" and "dock (deferred)" times is used.
-  Idle:    one launch, -Warmup seconds to settle, then CPU time and memory are
+  Idle:    one launch, -Warmup seconds to settle (default 70: past the 60 s "away" threshold; don't touch the PC while it runs), then CPU time and memory are
   sampled over -IdleSeconds.
 
   Exit code 0 = within limits, 1 = regression, 2 = measurement failed.
@@ -22,7 +22,7 @@
 #>
 param(
     [int]$Runs = 5,
-    [int]$Warmup = 10,
+    [int]$Warmup = 70,  # > 60 s without input, so the island is in its "away" re-read mode
     [int]$IdleSeconds = 60,
     [switch]$Update,
     [switch]$NoBuild
