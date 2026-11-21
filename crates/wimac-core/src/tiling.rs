@@ -63,6 +63,11 @@ pub fn tile_rect(work: Rect, tile: Tile, gap: i32) -> Rect {
 /// relative position and size (moving a window to another monitor), and
 /// keeping it fully inside `to`.
 pub fn move_between(window: Rect, from: Rect, to: Rect) -> Rect {
+    // A display that vanished mid-action can report an empty work area:
+    // leave the window where it is rather than computing a degenerate rect.
+    if to.width() == 0 || to.height() == 0 {
+        return window;
+    }
     let fx = to.width() as f32 / from.width().max(1) as f32;
     let fy = to.height() as f32 / from.height().max(1) as f32;
     let w = ((window.width() as f32 * fx).round() as i32).clamp(1, to.width() as i32);
@@ -156,6 +161,18 @@ mod tests {
         // A window hanging off the edge is pulled fully inside.
         let w = move_between(r(1900, 900, 2900, 1400), from, to);
         assert!(w.right <= to.right && w.bottom <= to.bottom);
+    }
+
+    #[test]
+    fn degenerate_displays_do_not_panic() {
+        // A display that vanished mid-action can report an empty work area.
+        let empty = r(0, 0, 0, 0);
+        let w = r(10, 10, 110, 110);
+        let moved = move_between(w, empty, r(0, 0, 1000, 800));
+        assert!(moved.width() >= 1 && moved.right <= 1000);
+        let _ = move_between(w, r(0, 0, 1000, 800), empty);
+        let _ = tile_rect(empty, Tile::Center, 8);
+        let _ = tile_rect(empty, Tile::Left, 8);
     }
 
     #[test]
