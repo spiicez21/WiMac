@@ -22,6 +22,8 @@ mod bluetooth;
 #[cfg(windows)]
 mod clock;
 #[cfg(windows)]
+mod diag;
+#[cfg(windows)]
 mod dock;
 #[cfg(windows)]
 mod gfx;

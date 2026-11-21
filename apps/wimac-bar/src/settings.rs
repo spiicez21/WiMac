@@ -93,6 +93,8 @@ pub enum Key {
     Notifications,
     /// Open config.toml in Notepad.
     OpenConfig,
+    /// Write a diagnostics folder to the Desktop.
+    ExportDiagnostics,
 }
 
 /// A row's control and current value.
@@ -207,11 +209,18 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         ),
         (
             "About",
-            vec![row(
-                Key::OpenConfig,
-                "Configuration file",
-                Control::Button("Open"),
-            )],
+            vec![
+                row(
+                    Key::OpenConfig,
+                    "Configuration file",
+                    Control::Button("Open"),
+                ),
+                row(
+                    Key::ExportDiagnostics,
+                    "Diagnostics for a bug report",
+                    Control::Button("Export"),
+                ),
+            ],
         ),
     ]
 }
@@ -232,7 +241,7 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
         }
         Key::Island => c.island.enabled = !c.island.enabled,
         Key::Notifications => c.island.notifications = !c.island.notifications,
-        Key::OpenConfig => return false,
+        Key::OpenConfig | Key::ExportDiagnostics => return false,
     }
     true
 }
@@ -293,6 +302,12 @@ impl Data {
     /// Change a setting, save config.toml (only that change, on top of the
     /// file as it is now), and ask the main loop to reload.
     fn change(&self, key: Key, index: usize) {
+        if key == Key::ExportDiagnostics {
+            if let Err(e) = crate::diag::export_now(&self.config_file) {
+                crate::notice::report(e);
+            }
+            return;
+        }
         if key == Key::OpenConfig {
             let path = windows_core::HSTRING::from(self.config_file.as_os_str());
             // SAFETY: static verb/program and a path string that outlive the call.
@@ -862,7 +877,7 @@ mod tests {
         assert!(apply(&mut c, Key::Notifications, 0));
         assert!(!c.island.notifications);
         assert!(
-            !apply(&mut c, Key::OpenConfig, 0),
+            !apply(&mut c, Key::ExportDiagnostics, 0) && !apply(&mut c, Key::OpenConfig, 0),
             "actions are not settings"
         );
         // Out-of-range indexes clamp instead of panicking.
