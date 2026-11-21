@@ -29,3 +29,23 @@ Every number here gives its method and the hardware it was measured on (see TEST
 
 - **Bar (M2):** 0 ms CPU over 10–20 s idle after warm-up (see `docs/M2_PLAN.md`).
 - **Rendering PoC (M0):** 0.010% of one core over 5 minutes (see `docs/M0_VALIDATION_REPORT.md` §6).
+
+## Regression baseline (M5)
+
+`scripts/perf-baseline.ps1` measures `wimac-bar` against a throwaway data folder (your settings are untouched) and compares it with `perf/baseline.json`:
+
+| Metric | How |
+|---|---|
+| `first_frame_ms` | Median of `-Runs` warm launches (`WIMAC_PROFILE=1`) |
+| `dock_deferred_ms` | Median deferred dock build in the same launches |
+| `idle_cpu_percent` | CPU time over `-IdleSeconds` after a `-Warmup`, as % of one core |
+| `working_set_mb`, `private_mb` | Memory at the end of the idle window |
+
+Each metric fails if it exceeds `max(baseline × (1 + tolerance), floor)`. The floor keeps tiny baselines (idle CPU) from flagging noise, and the 1% idle-CPU floor matches the CLAUDE.md target. Exit codes: 0 = pass, 1 = regression, 2 = measurement failed.
+
+```powershell
+pwsh scripts/perf-baseline.ps1            # check
+pwsh scripts/perf-baseline.ps1 -Update    # record new baseline values after an intended change
+```
+
+It needs a GPU and an interactive desktop, so it runs locally before merging performance-sensitive changes, not in CI. A second bar appears on screen while it runs. Until `recorded` in `baseline.json` shows a date, the values are seeded from the 2026-11-20 measurements above, and the memory values are placeholders.
