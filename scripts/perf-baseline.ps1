@@ -33,7 +33,10 @@ $baselineFile = Join-Path $root 'perf/baseline.json'
 $exe = Join-Path $root 'target/release/wimac-bar.exe'
 
 if (-not $NoBuild) {
-    & cargo build --release -p wimac-bar --locked
+    $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+    if (-not $cargo) { $cargo = Join-Path $HOME '.cargo/bin/cargo.exe' }
+    if (-not (Test-Path $cargo)) { Write-Host 'cargo not found; build first or pass -NoBuild'; exit 2 }
+    & $cargo build --release -p wimac-bar --locked
     if ($LASTEXITCODE -ne 0) { Write-Error 'build failed'; exit 2 }
 }
 if (-not (Test-Path $exe)) { Write-Host "missing $exe"; exit 2 }
