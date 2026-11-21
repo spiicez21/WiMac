@@ -32,8 +32,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, GetClassNameW, GetWindowThreadProcessId, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, GetClassNameW, GetWindowThreadProcessId,
+    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 
@@ -41,8 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 pub const WM_APP_NOTIF: u32 = WM_APP + 16;
 /// Thread message: a toast pop-up may have appeared; call [`Notifications::poke`].
 pub const WM_APP_TOAST: u32 = WM_APP + 20;
-/// Safety re-read interval when the change event is unavailable.
-pub const FALLBACK_POLL: Duration = Duration::from_secs(60);
+/// Re-read interval when the change event is unavailable. Each read costs
+/// ~250 ms of CPU with ~100 notifications: 15 s keeps idle CPU near 0.5%
+/// of a core while new notifications show within 15 s.
+pub const FALLBACK_POLL: Duration = Duration::from_secs(15);
 /// After a pop-up, re-read once more after this delay in case the
 /// notification list was updated after the pop-up appeared.
 const RETRY: Duration = Duration::from_millis(1500);
@@ -60,7 +62,7 @@ pub fn is_toast_host(class: &str, exe: &str) -> bool {
 
 unsafe extern "system" fn on_show(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     _id_child: i32,
@@ -74,13 +76,28 @@ unsafe extern "system" fn on_show(
     // SAFETY: valid buffer; a stale handle just returns 0.
     let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-    if class != "Windows.UI.Core.CoreWindow" {
+    // WIMAC_TOAST_DEBUG=1 prints the class and program (never titles or
+    // text) of every window that appears, to identify the toast host.
+    let debug = std::env::var_os("WIMAC_TOAST_DEBUG").is_some();
+    if class != "Windows.UI.Core.CoreWindow" && !debug {
         return;
     }
     let mut pid = 0u32;
     // SAFETY: valid out-pointer.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let exe = crate::audio::process_path(pid).unwrap_or_default();
+    if debug {
+        let name = std::path::Path::new(&exe)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let what = if event == EVENT_OBJECT_SHOW {
+            "shown"
+        } else {
+            "uncloaked"
+        };
+        eprintln!("toast-debug: {what} class={class:?} exe={name:?}");
+    }
     let ui = TOAST_UI.load(Ordering::Relaxed);
     if ui != 0 && is_toast_host(&class, &exe) {
         // SAFETY: plain message to the UI thread.
@@ -119,7 +136,7 @@ pub struct Notifications {
     tx: Sender<Msg>,
     queue: Arc<Mutex<VecDeque<Notif>>>,
     worker: Option<JoinHandle<()>>,
-    hook: HWINEVENTHOOK,
+    hooks: Vec<HWINEVENTHOOK>,
 }
 
 impl Notifications {
@@ -137,22 +154,29 @@ impl Notifications {
         TOAST_UI.store(ui_thread, Ordering::Relaxed);
         // SAFETY: out-of-context hook (no injection) delivered to this, the UI,
         // thread's message loop; removed in Drop on the same thread.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
-                None,
-                Some(on_show),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
+        // Windows 11 keeps toast windows alive and cloaks/uncloaks them, so
+        // both "shown" and "uncloaked" count. Two narrow hooks rather than one
+        // range, which would also deliver frequent location/name changes.
+        let hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED]
+            .into_iter()
+            .map(|e| unsafe {
+                SetWinEventHook(
+                    e,
+                    e,
+                    None,
+                    Some(on_show),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            })
+            .filter(|h| !h.is_invalid())
+            .collect();
         Self {
             tx,
             queue,
             worker,
-            hook,
+            hooks,
         }
     }
 
@@ -172,9 +196,9 @@ impl Notifications {
 
 impl Drop for Notifications {
     fn drop(&mut self) {
-        if !self.hook.is_invalid() {
+        for h in self.hooks.drain(..) {
             // SAFETY: our own hook, installed on this thread.
-            let _ = unsafe { UnhookWinEvent(self.hook) };
+            let _ = unsafe { UnhookWinEvent(h) };
         }
         TOAST_UI.store(0, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Stop);
