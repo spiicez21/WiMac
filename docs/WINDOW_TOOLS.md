@@ -1,0 +1,27 @@
+# Window tools
+
+All shortcuts act on the **foreground window** and use the monitor's work area, so they never cover the taskbar, the WiMac bar or the dock. Tiles leave 6 DIP gaps and line up on the window's *visible* edges: Windows 11's invisible resize borders are compensated.
+
+| Shortcut | Action |
+|---|---|
+| Win+Alt+← / → | Left / right half |
+| Win+Alt+↑ | Maximise |
+| Win+Alt+↓ | Centre at 60% of the work area |
+| Win+Alt+1 / 2 / 3 / 4 | Top-left / top-right / bottom-left / bottom-right quarter |
+| Win+Alt+N | Move to the next display, keeping relative position and size (stays maximised if it was) |
+| Win+Alt+M | Minimise |
+| Win+Alt+R | Restore the window WiMac minimised most recently; otherwise the top-most minimised window |
+| Win+Alt+` | Next window of the same app |
+
+If another app already owns a shortcut, WiMac logs that and skips it. For example, Windows 11 itself uses Win+Alt+K to mute the microphone, which is why the quarters use number keys.
+
+## Limitations
+
+- **Administrator (elevated) apps.** Windows' UIPI doesn't let a normal process move or resize windows of apps running as administrator. WiMac shows a notice, "Can't move \<app>: it's running as administrator.", and makes no change. Running WiMac elevated would lift this, but that isn't supported.
+- **Protected and system windows** (the lock screen, UAC prompts, some shell surfaces) aren't eligible. Only visible, unowned, non-tool, uncloaked app windows are acted on.
+- **Windows that close mid-action** produce "The window closed." and no change. Handles are re-checked right before every action.
+- **Displays that disappear mid-move** (an empty work area) leave the window where it is.
+- **Per-monitor-DPI apps** resize themselves when they arrive on a display with a different scale. WiMac places them twice to restore the intended size. Apps that don't respond to the second placement may end up slightly off.
+- **Minimise history** covers only windows minimised *with Win+Alt+M* while WiMac runs. Otherwise restore falls back to the top-most minimised window.
+- **Store (UWP) apps** host their windows in `ApplicationFrameHost`. Snapping works, but "next window of the same app" groups all Store apps together.
+- **Not yet verified on hardware:** Win+Alt+N with two or more displays, and mixed-DPI moves. The development machine has a single display.

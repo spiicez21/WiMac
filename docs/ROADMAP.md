@@ -44,11 +44,11 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 
 ## M4 - Window tools
 - [x] Enumerate eligible top-level windows.
-- [ ] Focus/minimize/maximize/restore.
+- [x] Focus/minimize/maximize/restore.
 - [x] Move windows between displays.
 - [x] Basic tiling presets.
 - [x] Graceful handling of protected/elevated windows.
-- [ ] Tests for display disconnect and window destruction races.
+- [x] Tests for display disconnect and window destruction races. (Limitations: docs/WINDOW_TOOLS.md.)
 
 **Exit:** window actions are reliable and limitations are documented.
 

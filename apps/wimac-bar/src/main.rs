@@ -102,6 +102,9 @@ mod app {
     const HOTKEY_VOLUME: i32 = 1;
     const HOTKEY_CONTROL: i32 = 2;
     const HOTKEY_LAUNCHER: i32 = 3;
+    const HOTKEY_MINIMISE: i32 = 30;
+    const HOTKEY_RESTORE: i32 = 31;
+    const HOTKEY_CYCLE: i32 = 32;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -541,6 +544,19 @@ mod app {
                 eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
             }
         }
+        // Focus shortcuts: minimise, restore last minimised, cycle app windows.
+        for (id, key, what) in [
+            (HOTKEY_MINIMISE, 0x4D, "Win+Alt+M"),
+            (HOTKEY_RESTORE, 0x52, "Win+Alt+R"),
+            (HOTKEY_CYCLE, 0xC0, "Win+Alt+`"),
+        ] {
+            // SAFETY: thread-level hotkey (no window); released when the process exits.
+            let registered =
+                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
+            if let Err(e) = registered {
+                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
+            }
+        }
         let mut keyboard_open = args.focus;
         if let Ok(path) = std::env::var("WIMAC_TEST_LAUNCH") {
             // Test hook for screenshots: launch a (missing) path at startup.
@@ -592,6 +608,20 @@ mod app {
                         let result = match action {
                             Some(tile) => crate::windowing::snap(tile),
                             None => crate::windowing::to_next_display(),
+                        };
+                        if let Err(text) = result {
+                            crate::notice::report(text);
+                        }
+                        continue;
+                    }
+                    WM_HOTKEY
+                        if [HOTKEY_MINIMISE, HOTKEY_RESTORE, HOTKEY_CYCLE]
+                            .contains(&(msg.wParam.0 as i32)) =>
+                    {
+                        let result = match msg.wParam.0 as i32 {
+                            HOTKEY_MINIMISE => crate::windowing::minimise(),
+                            HOTKEY_RESTORE => crate::windowing::restore_last(),
+                            _ => crate::windowing::cycle_app_windows(),
                         };
                         if let Err(text) = result {
                             crate::notice::report(text);

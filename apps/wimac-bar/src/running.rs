@@ -142,6 +142,14 @@ pub fn running_apps() -> Vec<RunningApp> {
     out
 }
 
+/// All app windows (as integer handles), top of the Z-order first.
+pub fn all_app_windows() -> Vec<RunningApp> {
+    let mut all: Vec<RunningApp> = Vec::new();
+    // SAFETY: the callback only dereferences `all` during this synchronous call.
+    let _ = unsafe { EnumWindows(Some(collect_all), LPARAM(&mut all as *mut _ as isize)) };
+    all
+}
+
 /// Ask every app window of `path` to close, like clicking its × button
 /// (WM_CLOSE). Apps can still prompt to save; nothing is force-killed.
 pub fn close_app(path: &str) {

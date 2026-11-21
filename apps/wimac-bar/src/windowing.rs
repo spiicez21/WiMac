@@ -17,11 +17,106 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    IsWindow, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow,
 };
 
 /// Gap between tiles, in DIPs.
 const GAP_DIP: i32 = 6;
+
+thread_local! {
+    /// Windows WiMac minimised, most recent last, for Win+Alt+R. Per UI
+    /// thread; handles are re-validated before use.
+    static MINIMISED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Pure: the window after `current` in `windows` (Z-order), wrapping.
+pub fn next_after(windows: &[isize], current: isize) -> Option<isize> {
+    match windows.iter().position(|&w| w == current) {
+        Some(i) if windows.len() > 1 => Some(windows[(i + 1) % windows.len()]),
+        Some(_) => None,
+        None => windows.first().copied(),
+    }
+}
+
+/// Pure: pop the most recent window that is still `restorable`, dropping
+/// stale entries (closed or already restored) on the way.
+pub fn pop_restorable(stack: &mut Vec<isize>, restorable: impl Fn(isize) -> bool) -> Option<isize> {
+    while let Some(w) = stack.pop() {
+        if restorable(w) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn hwnd(w: isize) -> HWND {
+    HWND(w as *mut _)
+}
+
+/// Still a live, minimised window?
+fn is_minimised(w: isize) -> bool {
+    // SAFETY: read-only queries; a stale handle simply returns false.
+    unsafe { IsWindow(Some(hwnd(w))).as_bool() && IsIconic(hwnd(w)).as_bool() }
+}
+
+/// Minimise the foreground window and remember it for restore.
+pub fn minimise() -> Result<(), String> {
+    let w = target()?;
+    // SAFETY: plain window-state change on a top-level window.
+    let _ = unsafe { ShowWindow(w, SW_MINIMIZE) };
+    MINIMISED.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|&x| x != w.0 as isize);
+        m.push(w.0 as isize);
+        // Bounded: only the recent history matters.
+        if m.len() > 32 {
+            m.remove(0);
+        }
+    });
+    Ok(())
+}
+
+/// Restore the window WiMac minimised most recently; otherwise the top-most
+/// minimised app window.
+pub fn restore_last() -> Result<(), String> {
+    let w = MINIMISED
+        .with(|m| pop_restorable(&mut m.borrow_mut(), is_minimised))
+        .or_else(|| {
+            crate::running::all_app_windows()
+                .into_iter()
+                .map(|a| a.window)
+                .find(|&w| is_minimised(w))
+        })
+        .ok_or("No minimised windows to restore.")?;
+    crate::running::activate(w);
+    Ok(())
+}
+
+/// Focus the next window of the same app as the foreground window.
+pub fn cycle_app_windows() -> Result<(), String> {
+    let current = target()?;
+    let mut pid = 0u32;
+    // SAFETY: valid out-pointer.
+    unsafe { GetWindowThreadProcessId(current, Some(&mut pid)) };
+    let path = crate::audio::process_path(pid).ok_or("Couldn't identify the app.")?;
+    let key = crate::running::path_key(&path);
+    let mut windows: Vec<isize> = crate::running::all_app_windows()
+        .into_iter()
+        .filter(|a| crate::running::path_key(&a.path) == key)
+        .map(|a| a.window)
+        .collect();
+    // Stable order (by handle) so repeated presses walk every window instead
+    // of bouncing between the top two in Z-order.
+    windows.sort_unstable();
+    match next_after(&windows, current.0 as isize) {
+        Some(next) => {
+            crate::running::activate(next);
+            Ok(())
+        }
+        None => Err("This app has only one window.".into()),
+    }
+}
 
 fn to_rect(r: RECT) -> Rect {
     Rect {
@@ -101,6 +196,11 @@ fn frame_and_bounds(hwnd: HWND) -> Option<(Rect, Rect)> {
 
 /// Place `hwnd` so its *visible* edges match `visible`.
 fn place(hwnd: HWND, visible: Rect) -> Result<(), String> {
+    // The window may have closed since the shortcut was pressed.
+    // SAFETY: read-only validity check.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("The window closed.".into());
+    }
     let (frame, bounds) = frame_and_bounds(hwnd).ok_or("The window closed.")?;
     let r = with_invisible_borders(visible, frame, bounds);
     // SAFETY: repositioning a top-level window; failure is reported below.
@@ -180,6 +280,47 @@ pub fn to_next_display() -> Result<(), String> {
         let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycling_walks_every_window_and_wraps() {
+        let w = [10, 20, 30];
+        assert_eq!(next_after(&w, 10), Some(20));
+        assert_eq!(next_after(&w, 30), Some(10));
+        assert_eq!(
+            next_after(&w, 99),
+            Some(10),
+            "unknown current: start at first"
+        );
+        assert_eq!(next_after(&[10], 10), None, "single window");
+        assert_eq!(next_after(&[], 10), None);
+    }
+
+    #[test]
+    fn restore_skips_stale_entries() {
+        let mut stack = vec![1, 2, 3, 4];
+        // 4 closed, 3 already restored, 2 still minimised.
+        let got = pop_restorable(&mut stack, |w| w == 2 || w == 1);
+        assert_eq!(got, Some(2));
+        assert_eq!(stack, [1], "stale entries dropped, older ones kept");
+        assert_eq!(pop_restorable(&mut vec![5], |_| false), None);
+    }
+
+    #[test]
+    fn actions_on_a_closed_window_fail_cleanly() {
+        // A handle that no longer refers to a window (destroyed between the
+        // shortcut and the action) must produce a message, not a panic.
+        let gone = HWND(0x7FFF_FFF0usize as *mut _);
+        assert_eq!(
+            place(gone, Rect::default()).unwrap_err(),
+            "The window closed."
+        );
+        assert!(!is_minimised(0x7FFF_FFF0));
+    }
 }
 
 #[cfg(test)]
