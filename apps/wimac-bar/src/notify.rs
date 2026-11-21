@@ -5,7 +5,11 @@
 //! A worker thread (MTA) subscribes to `NotificationChanged`, diffs the
 //! current toast list against the ids it has seen, and queues only *new*
 //! notifications (ones present at startup are not replayed). If the event is
-//! unavailable it falls back to re-reading the list every [`FALLBACK_POLL`].
+//! unavailable (always, for an unpackaged app) it re-reads the list when a
+//! toast pop-up appears on screen (a `SetWinEventHook` show event from the
+//! shell's notification host), plus a slow safety re-read every
+//! [`FALLBACK_POLL`]. Re-reading is costly (~250 ms with ~100 notifications in
+//! the Action Center), so it is never done on a short timer.
 //! Notification text is personal data: it is shown, never logged.
 
 use std::collections::{HashSet, VecDeque};
@@ -14,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -22,14 +27,66 @@ use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationKinds, UserNotification,
     UserNotificationChangedEventArgs,
 };
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_SHOW, GetClassNameW, GetWindowThreadProcessId, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 
 /// Thread message: a new notification was queued.
 pub const WM_APP_NOTIF: u32 = WM_APP + 16;
-/// Re-read interval used only when the change event is unavailable.
-pub const FALLBACK_POLL: Duration = Duration::from_secs(3);
+/// Thread message: a toast pop-up may have appeared; call [`Notifications::poke`].
+pub const WM_APP_TOAST: u32 = WM_APP + 20;
+/// Safety re-read interval when the change event is unavailable.
+pub const FALLBACK_POLL: Duration = Duration::from_secs(60);
+/// After a pop-up, re-read once more after this delay in case the
+/// notification list was updated after the pop-up appeared.
+const RETRY: Duration = Duration::from_millis(1500);
+
+/// UI thread receiving [`WM_APP_TOAST`] (0 = none). One watcher at a time.
+static TOAST_UI: AtomicU32 = AtomicU32::new(0);
+
+/// Pure: is this a pop-up from the shell's notification host?
+pub fn is_toast_host(class: &str, exe: &str) -> bool {
+    class == "Windows.UI.Core.CoreWindow"
+        && std::path::Path::new(exe)
+            .file_name()
+            .is_some_and(|f| f.eq_ignore_ascii_case("ShellExperienceHost.exe"))
+}
+
+unsafe extern "system" fn on_show(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || hwnd.is_invalid() {
+        return;
+    }
+    let mut buf = [0u16; 64];
+    // SAFETY: valid buffer; a stale handle just returns 0.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    if class != "Windows.UI.Core.CoreWindow" {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: valid out-pointer.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let exe = crate::audio::process_path(pid).unwrap_or_default();
+    let ui = TOAST_UI.load(Ordering::Relaxed);
+    if ui != 0 && is_toast_host(&class, &exe) {
+        // SAFETY: plain message to the UI thread.
+        let _ = unsafe { PostThreadMessageW(ui, WM_APP_TOAST, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 /// A notification as shown in the island.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +119,7 @@ pub struct Notifications {
     tx: Sender<Msg>,
     queue: Arc<Mutex<VecDeque<Notif>>>,
     worker: Option<JoinHandle<()>>,
+    hook: HWINEVENTHOOK,
 }
 
 impl Notifications {
@@ -76,7 +134,31 @@ impl Notifications {
             .name("wimac-notify".into())
             .spawn(move || worker(rx, changed, shared, ui_thread))
             .ok();
-        Self { tx, queue, worker }
+        TOAST_UI.store(ui_thread, Ordering::Relaxed);
+        // SAFETY: out-of-context hook (no injection) delivered to this, the UI,
+        // thread's message loop; removed in Drop on the same thread.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_show),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        Self {
+            tx,
+            queue,
+            worker,
+            hook,
+        }
+    }
+
+    /// A toast pop-up appeared: re-read the notification list now.
+    pub fn poke(&self) {
+        let _ = self.tx.send(Msg::Changed);
     }
 
     /// Take the oldest queued notification.
@@ -90,6 +172,11 @@ impl Notifications {
 
 impl Drop for Notifications {
     fn drop(&mut self) {
+        if !self.hook.is_invalid() {
+            // SAFETY: our own hook, installed on this thread.
+            let _ = unsafe { UnhookWinEvent(self.hook) };
+        }
+        TOAST_UI.store(0, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Stop);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -170,11 +257,13 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
                 "wimac-bar: notification events unavailable; checking every {FALLBACK_POLL:?}"
             );
         }
+        let mut retry = false;
         loop {
             let msg = if token.is_some() {
                 rx.recv().ok()
             } else {
-                match rx.recv_timeout(FALLBACK_POLL) {
+                let wait = if retry { RETRY } else { FALLBACK_POLL };
+                match rx.recv_timeout(wait) {
                     Ok(m) => Some(m),
                     Err(RecvTimeoutError::Timeout) => Some(Msg::Changed),
                     Err(RecvTimeoutError::Disconnected) => None,
@@ -207,7 +296,9 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
                     let _ = unsafe { PostThreadMessageW(ui, WM_APP_NOTIF, WPARAM(0), LPARAM(0)) };
                 }
             }
-            // Forget dismissed ones so the set does not grow forever.
+            // A pop-up whose notification wasn't listed yet: look once more.
+            let found_new = ids.iter().any(|id| !seen.contains(id));
+            retry = !retry && !found_new;
             seen = ids;
         }
         if let Some(t) = token {
@@ -223,6 +314,18 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_shell_notification_host_counts_as_toast() {
+        let host =
+            "C:/Windows/SystemApps/ShellExperienceHost_cw5n1h2txyewy/ShellExperienceHost.exe";
+        assert!(is_toast_host("Windows.UI.Core.CoreWindow", host));
+        assert!(!is_toast_host(
+            "Windows.UI.Core.CoreWindow",
+            "C:/x/StartMenuExperienceHost.exe"
+        ));
+        assert!(!is_toast_host("Chrome_WidgetWin_1", host));
+    }
 
     #[test]
     fn splits_title_and_body() {

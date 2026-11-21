@@ -1018,6 +1018,12 @@ mod app {
                         }
                         continue;
                     }
+                    crate::notify::WM_APP_TOAST => {
+                        if let Some(n) = &notifications {
+                            n.poke();
+                        }
+                        continue;
+                    }
                     crate::notify::WM_APP_NOTIF => {
                         while let Some(n) = notifications.as_ref().and_then(|n| n.next()) {
                             if let Some(i) = &island {
