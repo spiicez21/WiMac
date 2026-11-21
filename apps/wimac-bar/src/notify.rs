@@ -143,6 +143,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
         return;
     }
+    let profile = std::env::var_os("WIMAC_PROFILE").is_some();
     let run = || {
         let listener = UserNotificationListener::Current().ok()?;
         if listener.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
@@ -183,7 +184,15 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, queue: Arc<Mutex<VecDeque<Notif>>>
                 None | Some(Msg::Stop) => break,
                 Some(Msg::Changed) => {}
             }
+            let polled = std::time::Instant::now();
             let list = current(&listener);
+            if profile {
+                eprintln!(
+                    "profile: notif poll    {:6.1} ms ({} items)",
+                    polled.elapsed().as_secs_f64() * 1000.0,
+                    list.len()
+                );
+            }
             let ids: HashSet<u32> = list.iter().filter_map(|n| n.Id().ok()).collect();
             for n in &list {
                 if let Ok(id) = n.Id()

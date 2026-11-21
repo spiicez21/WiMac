@@ -492,8 +492,11 @@ mod app {
         let mut notice: Option<crate::notice::Notice> = None;
         // Now-playing media for the island (worker thread, event-driven).
         let media = Rc::new(crate::media::Media::start(ui_thread));
-        // New Windows notifications for the island.
-        let notifications = crate::notify::Notifications::start(ui_thread);
+        // New Windows notifications for the island. Only while shown: for an
+        // unpackaged app this is a 3 s poll, which costs idle CPU.
+        let wants_notifs = |c: &Config| c.island.enabled && c.island.notifications;
+        let mut notifications =
+            wants_notifs(&config).then(|| crate::notify::Notifications::start(ui_thread));
         phase("icons+index");
         let gfx = Rc::new(Gfx::new()?);
         // Frosted glass (None when Windows transparency effects are off).
@@ -721,6 +724,10 @@ mod app {
                     crate::settings::WM_APP_CONFIG => {
                         // Settings changed: reload and rebuild every surface.
                         config = read_config(args.data_dir.clone());
+                        if wants_notifs(&config) != notifications.is_some() {
+                            notifications = wants_notifs(&config)
+                                .then(|| crate::notify::Notifications::start(ui_thread));
+                        }
                         crate::panel::set_accent(&config.appearance.accent);
                         panel = None;
                         launcher = None;
@@ -1012,10 +1019,7 @@ mod app {
                         continue;
                     }
                     crate::notify::WM_APP_NOTIF => {
-                        while let Some(n) = notifications.next() {
-                            if !config.island.notifications {
-                                continue;
-                            }
+                        while let Some(n) = notifications.as_ref().and_then(|n| n.next()) {
                             if let Some(i) = &island {
                                 i.show_notification(n);
                             }
