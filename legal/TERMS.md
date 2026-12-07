@@ -1,7 +1,5 @@
 # WiMac Beta Terms of Use
 
-**DRAFT. Review with a qualified person before publishing.**
-
 Last updated: 2026-12-07
 
 These terms apply to the WiMac public beta ("WiMac", "the software"). By installing WiMac you agree to them. If you don't agree, don't install it.

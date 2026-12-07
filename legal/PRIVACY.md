@@ -1,7 +1,5 @@
 # WiMac Privacy Policy
 
-**DRAFT. Review with a qualified person before publishing.**
-
 Last updated: 2026-12-07
 
 **Short version:** WiMac collects nothing and sends nothing. Everything stays on your PC.
