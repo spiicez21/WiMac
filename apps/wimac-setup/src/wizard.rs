@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT,
@@ -36,8 +36,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -51,14 +51,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, InvalidateRect, KillTimer, LoadCursorW,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
+    GetMessageW, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
 };
-use windows_core::{HSTRING, PCWSTR, w};
+use windows_core::{BOOL, HSTRING, PCWSTR, w};
 use windows_numerics::Vector2;
 
 /// Worker finished (the result is in the shared slot).
@@ -435,6 +435,8 @@ impl State {
             return Ok(());
         };
         let mut hits = Vec::new();
+        let mut scroll = self.scroll;
+        let mut scroll_max = self.scroll_max;
         let dark = self.theme.dark;
         let elapsed = self.page_start.elapsed().as_secs_f32() * 1000.0;
         // Page fade-in (splash has its own animation).
@@ -911,8 +913,8 @@ impl State {
                         let mut m = DWRITE_TEXT_METRICS::default();
                         layout.GetMetrics(&mut m)?;
                         let view = box_bottom - box_top - 28.0;
-                        self.scroll_max = (m.height - view).max(0.0);
-                        self.scroll = self.scroll.clamp(0.0, self.scroll_max);
+                        scroll_max = (m.height - view).max(0.0);
+                        scroll = scroll.clamp(0.0, scroll_max);
                         rt.PushAxisAlignedClip(
                             &rect(r.left + 1.0, r.top + 14.0, r.right - 1.0, r.bottom - 14.0),
                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -920,18 +922,17 @@ impl State {
                         rt.DrawTextLayout(
                             Vector2 {
                                 X: PAD + 18.0,
-                                Y: box_top + 14.0 - self.scroll,
+                                Y: box_top + 14.0 - scroll,
                             },
                             &layout,
                             &b(sub_c, a)?,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
                         rt.PopAxisAlignedClip();
-                        if self.scroll_max > 0.0 {
+                        if scroll_max > 0.0 {
                             let track = box_bottom - box_top - 24.0;
                             let thumb = (view / m.height * track).max(24.0);
-                            let ty =
-                                box_top + 12.0 + (track - thumb) * (self.scroll / self.scroll_max);
+                            let ty = box_top + 12.0 + (track - thumb) * (scroll / scroll_max);
                             rt.FillRoundedRectangle(
                                 &rr(rect(W - PAD - 9.0, ty, W - PAD - 5.0, ty + thumb), 2.0),
                                 &b(sub_c, a * 0.6)?,
@@ -1604,6 +1605,8 @@ impl State {
             rt.EndDraw(None, None)?;
         }
         self.hits = hits;
+        self.scroll = scroll;
+        self.scroll_max = scroll_max;
         // Keep animating only while something moves.
         let moving = match self.page {
             Page::Splash => true,

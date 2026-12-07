@@ -101,9 +101,10 @@ mod app {
         else {
             return 1;
         };
+        let target = dir.to_path_buf();
         let options = move |start_at_login: bool| InstallOptions {
             source: source.clone(),
-            dir: dir.to_path_buf(),
+            dir: target.clone(),
             start_at_login,
             version: wimac_core::version::version(),
         };
