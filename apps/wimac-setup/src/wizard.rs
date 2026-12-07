@@ -91,6 +91,33 @@ const LOGO_RATIO: f32 = 600.0 / 170.0;
 const PRIVACY_URL: &str = "https://github.com/spiicez21/WiMac/blob/main/legal/PRIVACY.md";
 const ISSUES_URL: &str = "https://github.com/spiicez21/WiMac/issues";
 
+/// Pure: how a shortcut reads, given whether Win+Alt+key is free.
+pub fn shortcut_label(free: bool, key: &str) -> String {
+    if free {
+        format!("Win + Alt + {key}")
+    } else {
+        format!("Ctrl + Win + Alt + {key}")
+    }
+}
+
+/// The shortcut WiMac will use for `vk`: Win+Alt if no other app owns it,
+/// otherwise WiMac's Ctrl+Win+Alt fallback. Probed by registering and
+/// releasing it at once (WiMac isn't running while setup finishes).
+fn shortcut(vk: u32, key: &str) -> String {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+    };
+    // SAFETY: a thread hotkey registered and immediately released.
+    let free = unsafe {
+        let ok = RegisterHotKey(None, 0x7F00, MOD_WIN | MOD_ALT | MOD_NOREPEAT, vk).is_ok();
+        if ok {
+            let _ = UnregisterHotKey(None, 0x7F00);
+        }
+        ok
+    };
+    shortcut_label(free, key)
+}
+
 /// Pure: Markdown source → plain readable text for the license box.
 pub fn plain_text(md: &str) -> String {
     md.lines()
@@ -1208,11 +1235,13 @@ impl State {
                                 "WiMac is installed. Find it in the Start menu. A few shortcuts to get started:",
                                 y,
                             )? + 18.0;
+                            // What WiMac will actually get on this PC: another
+                            // app may own the Win+Alt version (see `shortcut`).
                             let keys = [
-                                ("Win + Alt + Space", "Launcher"),
-                                ("Win + Alt + ,", "WiMac Settings"),
-                                ("Win + Alt + C", "Control Center"),
-                                ("Win + Alt + ← →", "Snap windows"),
+                                (shortcut(0x20, "Space"), "Launcher"),
+                                (shortcut(0x54, "T"), "Widgets"),
+                                (shortcut(0xBC, ","), "WiMac Settings"),
+                                (shortcut(0x25, "← →"), "Snap windows"),
                             ];
                             let row_h = 36.0;
                             group(y, keys.len() as f32 * row_h)?;
@@ -1237,7 +1266,7 @@ impl State {
                                 )?;
                                 let kw = text_width(k, 12.5, DWRITE_FONT_WEIGHT_NORMAL);
                                 text(
-                                    k,
+                                    &k,
                                     12.5,
                                     DWRITE_FONT_WEIGHT_NORMAL,
                                     false,
@@ -1718,6 +1747,12 @@ mod tests {
         assert_eq!(steps(true, &Page::Failed("x".into())).1, 5);
         let (names, i) = steps(false, &Page::Working);
         assert_eq!(names[i], "Removal");
+    }
+
+    #[test]
+    fn shortcut_labels_show_the_fallback() {
+        assert_eq!(shortcut_label(true, "T"), "Win + Alt + T");
+        assert_eq!(shortcut_label(false, "T"), "Ctrl + Win + Alt + T");
     }
 
     #[test]

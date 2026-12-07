@@ -1522,28 +1522,37 @@ impl PanelData {
             // System figures.
             dc.FillRoundedRectangle(&rr(stats_r, 6.0), &control_fill);
             let pct = |v: f32| format!("{}%", (v * 100.0).round() as u32);
+            // (label, value, meter fill, level input: usage, battery inverted).
+            let cpu = st.cpu.unwrap_or(0.0);
+            let mem = st.memory as f32 / 100.0;
             let rows = [
                 (
                     "CPU",
                     st.cpu.map(pct).unwrap_or_else(|| "…".into()),
-                    st.cpu.unwrap_or(0.0),
+                    cpu,
+                    cpu,
                 ),
-                (
-                    "Memory",
-                    format!("{}%", st.memory),
-                    st.memory as f32 / 100.0,
-                ),
+                ("Memory", format!("{}%", st.memory), mem, mem),
                 (
                     "Battery",
                     st.battery
                         .map(|(p, ch)| format!("{p}%{}", if ch { " · charging" } else { "" }))
                         .unwrap_or_else(|| "No battery".into()),
                     st.battery.map(|(p, _)| f32::from(p) / 100.0).unwrap_or(0.0),
+                    st.battery
+                        .map(|(p, ch)| if ch { 0.0 } else { 1.0 - f32::from(p) / 100.0 })
+                        .unwrap_or(0.0),
                 ),
-                ("Up time", crate::today::format_uptime(st.uptime), -1.0),
+                ("Up time", crate::today::format_uptime(st.uptime), -1.0, 0.0),
             ];
             let track = b(&c.stroke)?;
-            for (i, (label, value, frac)) in rows.iter().enumerate() {
+            // Green / amber / red, readable in both themes.
+            let (ok_b, busy_b, high_b) = (
+                b(&rgba(0x3FB950, 1.0))?,
+                b(&rgba(0xE3A008, 1.0))?,
+                b(&rgba(0xF0524F, 1.0))?,
+            );
+            for (i, (label, value, frac, usage)) in rows.iter().enumerate() {
                 let ry = stats_r.1 + 6.0 + i as f32 * STAT_ROW_H;
                 let (ll, _, lh) = g.layout(label, &g.regular)?;
                 dc.DrawTextLayout(
@@ -1562,14 +1571,19 @@ impl PanelData {
                 // A thin meter between label and value.
                 if *frac >= 0.0 {
                     let (bx0, bx1) = (stats_r.0 + 84.0, stats_r.0 + 160.0);
-                    let by = ry + STAT_ROW_H / 2.0 - 1.5;
-                    dc.FillRoundedRectangle(&rr((bx0, by, bx1, by + 3.0), 1.5), &track);
+                    let by = ry + STAT_ROW_H / 2.0 - 2.0;
+                    dc.FillRoundedRectangle(&rr((bx0, by, bx1, by + 4.0), 2.0), &track);
+                    let fill = match crate::today::level(*usage) {
+                        crate::today::Level::Ok => &ok_b,
+                        crate::today::Level::Busy => &busy_b,
+                        crate::today::Level::High => &high_b,
+                    };
                     dc.FillRoundedRectangle(
                         &rr(
-                            (bx0, by, bx0 + (bx1 - bx0) * frac.clamp(0.0, 1.0), by + 3.0),
-                            1.5,
+                            (bx0, by, bx0 + (bx1 - bx0) * frac.clamp(0.0, 1.0), by + 4.0),
+                            2.0,
                         ),
-                        &accent_b,
+                        fill,
                     );
                 }
             }

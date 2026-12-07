@@ -84,6 +84,29 @@ pub fn cpu_fraction(prev: (u64, u64), now: (u64, u64)) -> Option<f32> {
     (total > 0).then(|| (1.0 - idle as f32 / total as f32).clamp(0.0, 1.0))
 }
 
+/// How a meter should read: fine, busy or high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Green.
+    Ok,
+    /// Amber.
+    Busy,
+    /// Red.
+    High,
+}
+
+/// Pure: level for a usage fraction (CPU, memory); for battery pass
+/// `1.0 - charge`, so a low battery reads as high.
+pub fn level(frac: f32) -> Level {
+    if frac >= 0.85 {
+        Level::High
+    } else if frac >= 0.6 {
+        Level::Busy
+    } else {
+        Level::Ok
+    }
+}
+
 /// Pure: "3 d 4 h", "5 h 12 min", "7 min".
 pub fn format_uptime(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
@@ -218,6 +241,15 @@ mod tests {
             None,
             "counter went backwards"
         );
+    }
+
+    #[test]
+    fn meter_levels() {
+        assert_eq!(level(0.2), Level::Ok);
+        assert_eq!(level(0.6), Level::Busy);
+        assert_eq!(level(0.89), Level::High);
+        // Battery at 10% charge reads as high (bad).
+        assert_eq!(level(1.0 - 0.10), Level::High);
     }
 
     #[test]
