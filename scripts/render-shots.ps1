@@ -112,11 +112,14 @@ foreach ($s in $scenes) {
 version = 1
 [general]
 hide_taskbar = true
+[appearance]
+theme = "dark"
 [dock]
 customized = true
 pinned = ['C:\Windows\explorer.exe', 'C:\Windows\System32\notepad.exe', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Windows\System32\cmd.exe', 'C:\Windows\System32\mspaint.exe']
 "@
     foreach ($k in $s.e.Keys) { Set-Item "Env:$k" $s.e[$k] }
+    $env:WIMAC_ISLAND_DEMO_ART = (Resolve-Path (Join-Path $root 'scripts/shots/cover.png')).Path
     $args = @('--data-dir', "`"$data`"", '--exit-after-secs', '60') + $s.a
     $p = Start-Process -FilePath $bar -ArgumentList $args -PassThru
     Wait $Settle

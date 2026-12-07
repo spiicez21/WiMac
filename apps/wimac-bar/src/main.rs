@@ -372,10 +372,13 @@ mod app {
                 // Test hook for screenshots: a sample track when nothing reports one.
                 let demo =
                     std::env::var_os("WIMAC_ISLAND_DEMO").map(|_| crate::media::NowPlaying {
-                        title: "Midnight City".into(),
-                        artist: "M83".into(),
+                        title: "Afterglow".into(),
+                        artist: "Demo Session".into(),
                         playing: true,
-                        art: None,
+                        // Optional cover image for screenshots.
+                        art: std::env::var("WIMAC_ISLAND_DEMO_ART")
+                            .ok()
+                            .and_then(|p| std::fs::read(p).ok()),
                         source: String::new(),
                         ..Default::default()
                     });
