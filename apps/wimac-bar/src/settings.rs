@@ -89,6 +89,8 @@ pub enum Key {
     DockAutoHide,
     /// general.hide_taskbar
     HideTaskbar,
+    /// general.workspaces
+    Workspaces,
     /// island.enabled
     Island,
     /// island.notifications
@@ -200,6 +202,21 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
+            "Desktops",
+            vec![row(
+                Key::Workspaces,
+                "Show desktops in the bar",
+                Control::Choice(
+                    vec!["Auto", "Always", "Never"],
+                    match c.general.workspaces {
+                        wimac_config::Workspaces::Auto => 0,
+                        wimac_config::Workspaces::Always => 1,
+                        wimac_config::Workspaces::Never => 2,
+                    },
+                ),
+            )],
+        ),
+        (
             "Island",
             vec![
                 row(
@@ -247,6 +264,13 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
             c.dock.auto_hide = [AutoHide::Smart, AutoHide::Always, AutoHide::Never][index.min(2)]
         }
         Key::HideTaskbar => c.general.hide_taskbar = !c.general.hide_taskbar,
+        Key::Workspaces => {
+            c.general.workspaces = [
+                wimac_config::Workspaces::Auto,
+                wimac_config::Workspaces::Always,
+                wimac_config::Workspaces::Never,
+            ][index.min(2)]
+        }
         Key::Island => c.island.enabled = !c.island.enabled,
         Key::Notifications => c.island.notifications = !c.island.notifications,
         Key::OpenConfig | Key::ExportDiagnostics => return false,

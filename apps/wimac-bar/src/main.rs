@@ -64,6 +64,8 @@ mod uia;
 mod wifi;
 #[cfg(windows)]
 mod windowing;
+#[cfg(windows)]
+mod workspaces;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -113,6 +115,8 @@ mod app {
     const HOTKEY_RESTORE: i32 = 31;
     const HOTKEY_CYCLE: i32 = 32;
     const HOTKEY_SETTINGS: i32 = 33;
+    const HOTKEY_DESK_PREV: i32 = 34;
+    const HOTKEY_DESK_NEXT: i32 = 35;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -188,7 +192,14 @@ mod app {
         let palette = theme::palette(mode);
         let mut bars = Vec::with_capacity(displays.len());
         for d in &displays {
-            bars.push(Bar::new(gfx, d, mode, palette, backdrop)?);
+            bars.push(Bar::new(
+                gfx,
+                d,
+                mode,
+                palette,
+                backdrop,
+                config.general.workspaces,
+            )?);
         }
         draw_all(gfx, &bars, sources)?;
         Ok(bars)
@@ -527,6 +538,9 @@ mod app {
         // first deactivates and closes it) toggles instead of reopening.
         let mut last_closed: Option<(PanelKind, Instant)> = None;
         phase("backdrop");
+        // Virtual desktops: read once, then follow registry change events.
+        crate::workspaces::refresh();
+        let _desktops_watch = crate::workspaces::Watcher::start(ui_thread);
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
         phase("bars");
         let mut island = build_island(&gfx, &icons, &media, &config);
@@ -618,6 +632,8 @@ mod app {
             (HOTKEY_RESTORE, 0x52, "Win+Alt+R"),
             (HOTKEY_CYCLE, 0xC0, "Win+Alt+`"),
             (HOTKEY_SETTINGS, 0xBC, "Win+Alt+,"),
+            (HOTKEY_DESK_PREV, 0x21, "Win+Alt+PageUp"),
+            (HOTKEY_DESK_NEXT, 0x22, "Win+Alt+PageDown"),
         ] {
             // SAFETY: thread-level hotkey (no window); released when the process exits.
             let registered =
@@ -717,6 +733,31 @@ mod app {
                             &paths,
                             ui_thread,
                         );
+                        continue;
+                    }
+                    crate::workspaces::WM_APP_DESKTOPS => {
+                        crate::workspaces::refresh();
+                        draw_all(&gfx, &bars, &sources)?;
+                        continue;
+                    }
+                    crate::workspaces::WM_APP_DESKTOP_GO => {
+                        if let Err(text) = crate::workspaces::go(msg.wParam.0) {
+                            crate::notice::report(text);
+                        }
+                        continue;
+                    }
+                    WM_HOTKEY
+                        if [HOTKEY_DESK_PREV, HOTKEY_DESK_NEXT]
+                            .contains(&(msg.wParam.0 as i32)) =>
+                    {
+                        let delta = if msg.wParam.0 as i32 == HOTKEY_DESK_PREV {
+                            -1
+                        } else {
+                            1
+                        };
+                        if let Err(text) = crate::workspaces::step(delta) {
+                            crate::notice::report(text);
+                        }
                         continue;
                     }
                     WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_SETTINGS => {
