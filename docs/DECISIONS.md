@@ -142,3 +142,9 @@ Keep a short record of important decisions. Add a new dated section rather than 
 - No high-contrast theme yet.
 
 **Revisit when:** Settings needs rich text entry, lists or complex layouts beyond what the toolkit reasonably supports.
+
+## ADR-014: Brand wordmark
+
+**Date:** 2026-12-07. **Status:** accepted.
+
+The owner supplied the WiMac wordmark: a pixel "Wi" and a bold "Mać" (`docs/assets/brand/`). The first version placed a leaf over the "ć" that read as Apple's logo. That conflicted with the rule against Apple branding and carried trademark risk for a public release. The owner replaced the leaf with an original flourish before launch. The README, setup and terms keep a "not affiliated with Apple or Microsoft" statement. Any future mark must not resemble Apple or Microsoft logos.

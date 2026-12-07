@@ -294,7 +294,7 @@ fn start_services(args: &Args, paths: &Paths) -> Option<(logging::LogGuard, Cras
             return None;
         }
     };
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "core starting");
+    tracing::info!(version = %wimac_core::version::display(), "core starting");
     match &status {
         LoadStatus::Loaded => tracing::info!("config loaded"),
         LoadStatus::CreatedDefault => tracing::info!("config created with defaults"),

@@ -1,0 +1,36 @@
+name: Bug report
+description: Something in WiMac doesn't work as expected
+labels: [bug, beta]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: WiMac version
+      description: Shown in WiMac Settings > About, e.g. 1.0.0.0 beta
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      placeholder: Windows 11 24H2 (build 26100)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: setup
+    attributes:
+      label: Displays and setup
+      description: Number of monitors, scaling, and anything unusual (other shell tools, etc.)
+  - type: markdown
+    attributes:
+      value: "Tip: WiMac Settings > About > Export creates a diagnostics folder. Review it before attaching: it contains your config and recent logs."
