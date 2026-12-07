@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/banner.png" alt="WiMac: a macOS-inspired desktop layer for Windows 11" width="100%"></p>
+
 # WiMac
 
 **A macOS-inspired desktop layer for Windows 11: a menu bar, dock, launcher, media island and window tools, built natively in Rust.**
