@@ -79,7 +79,7 @@ pub fn export_now(config_file: &Path) -> Result<PathBuf, String> {
         })
         .collect();
     let facts = Facts {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: wimac_core::version::display(),
         windows: windows_line(),
         displays,
         created: stamp.clone(),

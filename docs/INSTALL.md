@@ -12,7 +12,7 @@ This creates `dist\WiMac-<version>\` (and a `.zip`) containing `wimac.exe`, `wim
 
 ## Install
 
-Run `wimac-setup.exe` from the package folder. It asks for confirmation, then asks whether WiMac should start when you sign in. The default answer is **No**.
+Run `wimac-setup.exe` from the package folder. A setup window (rounded, frosted-glass Windows 11 style) shows a short splash, then four steps: **Welcome** (what WiMac is, plus a beta warning), **Terms** (must be accepted to continue), **Privacy** and **Options**. "Start WiMac when I sign in" is **off** by default. The uninstaller uses the same window and asks before deleting your settings (also off by default).
 
 | What | Where |
 |---|---|

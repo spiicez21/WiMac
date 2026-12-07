@@ -1,7 +1,7 @@
 //! WiMac setup: per-user install and uninstall, no admin.
 //!
 //! ```text
-//! wimac-setup                      install from this folder (asks first)
+//! wimac-setup                      install from this folder (setup window)
 //! wimac-setup --silent [--start-at-login] [--dir <path>]
 //! wimac-setup --uninstall [--silent] [--remove-data] [--dir <path>]
 //! ```
@@ -12,6 +12,8 @@
 mod plan;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod wizard;
 
 use std::path::PathBuf;
 
@@ -57,40 +59,8 @@ fn main() {
 mod app {
     use super::*;
     use crate::plan::{self, InstallOptions};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_YESNO,
-        MESSAGEBOX_STYLE, MessageBoxW,
-    };
-    use windows_core::HSTRING;
-
-    fn ask(text: &str, style: MESSAGEBOX_STYLE) -> bool {
-        // SAFETY: plain modal message box with owned strings.
-        unsafe {
-            MessageBoxW(
-                None,
-                &HSTRING::from(text),
-                &HSTRING::from("WiMac Setup"),
-                style,
-            ) == IDYES
-        }
-    }
-
-    fn tell(text: &str, error: bool) {
-        let icon = if error {
-            MB_ICONERROR
-        } else {
-            MB_ICONINFORMATION
-        };
-        // SAFETY: as above.
-        unsafe {
-            MessageBoxW(
-                None,
-                &HSTRING::from(text),
-                &HSTRING::from("WiMac Setup"),
-                icon,
-            )
-        };
-    }
+    use crate::wizard::{self, Choices, Mode};
+    use std::path::Path;
 
     fn default_dir() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("WiMac"))
@@ -101,126 +71,129 @@ mod app {
         p.config_file().parent().map(|d| d.to_path_buf())
     }
 
+    fn launch(dir: &Path) {
+        let _ = std::process::Command::new(dir.join("wimac.exe")).spawn();
+    }
+
     pub fn run() -> i32 {
         let args = match parse(std::env::args().skip(1)) {
             Ok(a) => a,
             Err(e) => {
-                tell(&e, true);
+                eprintln!("wimac-setup: {e}");
                 return 2;
             }
         };
         let Some(dir) = args.dir.clone().or_else(default_dir) else {
-            tell("Couldn't find your local app data folder.", true);
+            eprintln!("wimac-setup: couldn't find the local app data folder");
             return 1;
         };
-        let result = if args.uninstall {
+        if args.uninstall {
             uninstall(&args, &dir)
         } else {
             install(&args, &dir)
+        }
+    }
+
+    fn install(args: &Args, dir: &Path) -> i32 {
+        let Some(source) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+        else {
+            return 1;
         };
-        match result {
-            Ok(Some(done)) => {
-                if !args.silent {
-                    tell(&done, false);
+        let options = move |start_at_login: bool| InstallOptions {
+            source: source.clone(),
+            dir: dir.to_path_buf(),
+            start_at_login,
+            version: wimac_core::version::version(),
+        };
+        if args.silent {
+            return match plan::install(&mut crate::win::Win, &options(args.start_at_login)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("wimac-setup: {e}");
+                    1
+                }
+            };
+        }
+        let upgrade = dir.join("wimac.exe").is_file();
+        let make = options.clone();
+        let work: wizard::Work = Box::new(move |c: Choices| {
+            plan::install(&mut crate::win::Win, &make(c.start_at_login))
+        });
+        let mode = Mode::Install {
+            source: options(false).source,
+            dir: dir.to_path_buf(),
+            upgrade,
+        };
+        let defaults = Choices {
+            start_at_login: args.start_at_login,
+            launch: true,
+            remove_data: false,
+        };
+        match wizard::run(mode, defaults, work) {
+            Some(c) => {
+                if c.launch {
+                    launch(dir);
                 }
                 0
             }
-            Ok(None) => 0, // cancelled, or handed over to a relocated copy
-            Err(e) => {
-                if !args.silent {
-                    tell(&e, true);
-                }
-                eprintln!("wimac-setup: {e}");
-                1
-            }
+            None => 1,
         }
     }
 
-    fn install(args: &Args, dir: &std::path::Path) -> Result<Option<String>, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let source = exe.parent().ok_or("No setup folder.")?.to_path_buf();
-        let version = env!("CARGO_PKG_VERSION");
-        let mut start_at_login = args.start_at_login;
-        if !args.silent {
-            if !ask(
-                &format!(
-                    "Install WiMac {version} for your account?\n\n\
-                     Folder: {}\n\nNo administrator rights are needed. Explorer and \
-                     the Windows taskbar stay as they are.",
-                    dir.display()
-                ),
-                MB_YESNO | MB_ICONQUESTION,
-            ) {
-                return Ok(None);
-            }
-            start_at_login = ask(
-                "Start WiMac when you sign in?\n\nYou can change this later in Windows \
-                 Settings > Apps > Startup.",
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-            );
-        }
-        plan::install(
-            &mut crate::win::Win,
-            &InstallOptions {
-                source,
-                dir: dir.to_path_buf(),
-                start_at_login,
-                version: version.into(),
-            },
-        )?;
-        if !args.silent
-            && ask(
-                "WiMac is installed. Start it now?",
-                MB_YESNO | MB_ICONQUESTION,
-            )
+    fn uninstall(args: &Args, dir: &Path) -> i32 {
+        // A running exe can't delete itself: when started from the install
+        // folder, hand over to a temporary copy before showing anything.
+        if !args.relocated
+            && let Ok(exe) = std::env::current_exe()
+            && exe.starts_with(dir)
         {
-            let _ = std::process::Command::new(dir.join("wimac.exe")).spawn();
-        }
-        Ok(Some(
-            "WiMac is installed. Find it in the Start menu.".into(),
-        ))
-    }
-
-    fn uninstall(args: &Args, dir: &std::path::Path) -> Result<Option<String>, String> {
-        let mut remove_data = args.remove_data;
-        if !args.relocated {
-            if !args.silent {
-                if !ask("Uninstall WiMac?", MB_YESNO | MB_ICONQUESTION) {
-                    return Ok(None);
-                }
-                remove_data = ask(
-                    "Also remove your WiMac settings and logs?",
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                );
-            }
-            // A running exe can't delete itself: when run from the install
-            // folder, continue from a temporary copy.
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            if exe.starts_with(dir) {
-                let temp = std::env::temp_dir()
-                    .join(format!("wimac-uninstall-{}.exe", std::process::id()));
-                std::fs::copy(&exe, &temp)
-                    .map_err(|e| format!("Couldn't prepare uninstall: {e}"))?;
+            let temp =
+                std::env::temp_dir().join(format!("wimac-uninstall-{}.exe", std::process::id()));
+            if std::fs::copy(&exe, &temp).is_ok() {
                 let mut cmd = std::process::Command::new(&temp);
                 cmd.args(["--uninstall", "--relocated", "--dir"]).arg(dir);
                 if args.silent {
                     cmd.arg("--silent");
                 }
-                if remove_data {
+                if args.remove_data {
                     cmd.arg("--remove-data");
                 }
-                cmd.spawn()
-                    .map_err(|e| format!("Couldn't start uninstall: {e}"))?;
-                return Ok(None);
+                if cmd.spawn().is_ok() {
+                    return 0;
+                }
             }
         }
-        let data = if remove_data { data_dir() } else { None };
-        plan::uninstall(&mut crate::win::Win, dir, data.as_deref())?;
-        Ok(Some(if remove_data {
-            "WiMac and its settings were removed.".into()
-        } else {
-            "WiMac was removed. Your settings were kept.".into()
-        }))
+        let owned = dir.to_path_buf();
+        let remove = move |remove_data: bool| {
+            let data = if remove_data { data_dir() } else { None };
+            plan::uninstall(&mut crate::win::Win, &owned, data.as_deref())
+        };
+        if args.silent {
+            return match remove(args.remove_data) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("wimac-setup: {e}");
+                    1
+                }
+            };
+        }
+        let work: wizard::Work = Box::new(move |c: Choices| remove(c.remove_data));
+        let defaults = Choices {
+            remove_data: args.remove_data,
+            ..Choices::default()
+        };
+        match wizard::run(
+            Mode::Uninstall {
+                dir: dir.to_path_buf(),
+            },
+            defaults,
+            work,
+        ) {
+            Some(_) => 0,
+            None => 1,
+        }
     }
 }
 
