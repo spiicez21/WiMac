@@ -65,11 +65,11 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** usable MVP with documented install, update, uninstall, and recovery.
 
 ## M6 - Advanced desktop experience
-- [ ] Workspace UI.
-- [ ] Windows virtual desktop integration investigation.
-- [ ] Plugin/module contract.
+- [x] Workspace UI: desktop indicator in the bar (#47). Overview overlay proposed in docs/M6_PLAN.md.
+- [x] Windows virtual desktop integration investigation (docs/M6_PLAN.md §1).
+- [x] Plugin/module contract: designed in ADR-016 (out-of-process, named pipe, capabilities). Implementation pending.
 - [ ] Optional widgets.
-- [ ] Deeper shell integration feasibility study.
+- [x] Deeper shell integration feasibility study: not recommended (docs/M6_PLAN.md §6, ADR-015).
 
 **Exit:** feature proposals backed by compatibility, security, and recovery analysis.
 
