@@ -47,3 +47,7 @@ WiMac Settings > Bar and widgets has an **Open** button for the Today panel. The
 If another app already uses a Win+Alt shortcut, WiMac uses **Ctrl+Win+Alt** with the same key instead, and records which one it chose in `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. Common owners:
 - **Xbox Game Bar:** Win+Alt+R (record), Win+Alt+T (recording timer), Win+Alt+M (microphone). Change them in Game Bar > Settings > Shortcuts, or use WiMac's Ctrl+Win+Alt versions.
 - **Window managers and launchers** (Raycast, PowerToys and similar) may take Win+Alt+arrows or number keys.
+
+## Desktop overview
+
+**Win+Alt+Tab** (or Ctrl+Win+Alt+Tab if another app owns it) shows every virtual desktop as a card with the icons of the apps open on it. The current desktop is marked with a dot. Use ← / → and Enter, a number key 1–9, or a click to switch; Esc or clicking away closes it. Windows are matched to desktops with Windows' documented `IVirtualDesktopManager`. The list is gathered once when the overview opens, with no polling.

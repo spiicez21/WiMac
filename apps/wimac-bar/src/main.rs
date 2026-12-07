@@ -47,6 +47,8 @@ mod notice;
 #[cfg(windows)]
 mod notify;
 #[cfg(windows)]
+mod overview;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod policy;
@@ -147,6 +149,7 @@ mod app {
     const HOTKEY_DESK_PREV: i32 = 34;
     const HOTKEY_DESK_NEXT: i32 = 35;
     const HOTKEY_TODAY: i32 = crate::today::HOTKEY_ID;
+    const HOTKEY_OVERVIEW: i32 = 37;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -556,6 +559,7 @@ mod app {
         crate::dock::register_class(hinst.into())?;
         crate::menu::register_class(hinst.into())?;
         crate::launcher::register_class(hinst.into())?;
+        crate::overview::register_class(hinst.into())?;
         crate::notice::register_class(hinst.into())?;
         crate::island::register_class(hinst.into())?;
         crate::settings::register_class(hinst.into())?;
@@ -577,6 +581,7 @@ mod app {
         // Installed apps for the launcher, indexed in the background.
         let app_index = crate::apps_index::AppIndex::start();
         let mut launcher: Option<crate::launcher::Launcher> = None;
+        let mut overview: Option<crate::overview::Overview> = None;
         let mut notice: Option<crate::notice::Notice> = None;
         // Now-playing media for the island (worker thread, event-driven).
         let media = Rc::new(crate::media::Media::start(ui_thread));
@@ -690,6 +695,7 @@ mod app {
             (HOTKEY_DESK_PREV, 0x21, "Win+Alt+PageUp"),
             (HOTKEY_DESK_NEXT, 0x22, "Win+Alt+PageDown"),
             (HOTKEY_TODAY, 0x54, "Win+Alt+T"),
+            (HOTKEY_OVERVIEW, 0x09, "Win+Alt+Tab"),
         ] {
             register_shortcut(id, key, what);
         }
@@ -907,6 +913,40 @@ mod app {
                         if notice.as_ref().is_some_and(|n| n.is(msg.wParam.0)) {
                             notice = None;
                         }
+                        continue;
+                    }
+                    WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_OVERVIEW => {
+                        if overview.take().is_none()
+                            && let Some(display) = Win32DisplayProvider
+                                .displays()
+                                .ok()
+                                .and_then(|d| d.into_iter().next())
+                        {
+                            let mode = theme::resolve(
+                                config.appearance.theme,
+                                theme::system_uses_light_theme(),
+                            );
+                            overview = match crate::overview::Overview::open(
+                                gfx.clone(),
+                                icons.clone(),
+                                backdrop.as_deref(),
+                                &display,
+                                mode,
+                                ui_thread,
+                            ) {
+                                Some(Ok(o)) => Some(o),
+                                Some(Err(e)) => {
+                                    eprintln!("wimac-bar: overview failed: {e}");
+                                    None
+                                }
+                                // Windows hasn't recorded any desktops yet.
+                                None => None,
+                            };
+                        }
+                        continue;
+                    }
+                    crate::overview::WM_APP_OVERVIEW_CLOSE => {
+                        overview = None;
                         continue;
                     }
                     crate::launcher::WM_APP_LAUNCHER_CLOSE => {
