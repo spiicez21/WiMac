@@ -43,19 +43,32 @@ impl Gfx {
     /// Create hardware D3D11 → D2D → DComp devices and text formats.
     pub fn new() -> Result<Self> {
         let mut d3d: Option<ID3D11Device> = None;
-        // SAFETY: out-pointer is a valid Option<ID3D11Device>; other args are constants.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
-            )?;
+        // Hardware first; Windows' software rasteriser (WARP) on machines
+        // without a usable GPU (VMs, remote sessions, CI).
+        for driver in [
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        ] {
+            // SAFETY: out-pointer is a valid Option<ID3D11Device>; other args are constants.
+            let created = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )
+            };
+            if created.is_ok() && d3d.is_some() {
+                break;
+            }
+            if driver != D3D_DRIVER_TYPE_HARDWARE {
+                created?;
+            }
         }
         let d3d =
             d3d.ok_or_else(|| windows_core::Error::from_hresult(windows_core::HRESULT(-1)))?;
