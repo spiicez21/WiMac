@@ -25,9 +25,7 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompos
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_OR, SetWindowRgn,
-};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, UiaReturnRawElementProvider, UiaRootObjectId,
@@ -66,11 +64,11 @@ const EXPANDED: (f32, f32) = (380.0, 112.0);
 const TOP_GAP: f32 = 0.0;
 /// Window width: room for the player and a notification side by side.
 const WINDOW_W: f32 = 720.0;
-/// Notification pill size and corner radius.
-const NOTIF: (f32, f32) = (320.0, 46.0);
-const NOTIF_R: f32 = 16.0;
-/// Gap between the player and the notification pill.
-const GROUP_GAP: f32 = 8.0;
+/// The notch while it shows a notification, and its bottom corner radius.
+const NOTIF: (f32, f32) = (360.0, 64.0);
+const NOTIF_R: f32 = 20.0;
+/// Outward flare where the notch meets the screen's top edge (macOS style).
+pub const EAR: f32 = 7.0;
 const NOTIF_TIMER: usize = 3;
 /// Progress-bar tick, only while the card is open and playing.
 const PROGRESS_TIMER: usize = 4;
@@ -97,27 +95,22 @@ pub fn progress(position_ms: u64, duration_ms: u64) -> f32 {
 /// How long a notification stays.
 pub const NOTIF_MS: u32 = 5000;
 
-/// A pill on screen: `(left, width, height)` in DIPs.
+/// The notch on screen: `(left, width, height)` in DIPs.
 type Span = (f32, f32, f32);
 
-/// Pure: left edges (DIPs) of the player and notification pills, and the
-/// notification's visible width, centred as a group. `player_w` is `None`
-/// when nothing plays; `n` is the notification's show progress (0..=1): the
-/// notification grows out from the player's side and pushes it aside.
-pub fn group(player_w: Option<f32>, n: f32) -> (f32, f32, f32) {
+/// Pure: the one notch's size and bottom radius, blending the player state
+/// `(w, h, r)` (or nothing) into the notification card by `n` (0..=1).
+pub fn notch(player: Option<(f32, f32, f32)>, n: f32) -> (f32, f32, f32) {
     let n = n.clamp(0.0, 1.0);
-    let nw = NOTIF.0 * n;
-    match player_w {
-        Some(pw) => {
-            let total = pw + (GROUP_GAP + NOTIF.0) * n;
-            let start = (WINDOW_W - total) / 2.0;
-            (start, start + pw + GROUP_GAP * n, nw)
-        }
-        None => {
-            let left = (WINDOW_W - nw) / 2.0;
-            (left, left, nw)
-        }
-    }
+    // With nothing playing the notch grows out of a small stub.
+    let (w, h, r) = player.unwrap_or((NOTIF.0 * 0.4, COLLAPSED.1, 10.0));
+    let lerp = |a: f32, b: f32| a + (b - a) * n;
+    (lerp(w, NOTIF.0), lerp(h, NOTIF.1), lerp(r, NOTIF_R))
+}
+
+/// Pure: left edge that centres a notch of width `w` in the window.
+pub fn centred(w: f32) -> f32 {
+    (WINDOW_W - w) / 2.0
 }
 
 const GLYPH_PREV: char = '\u{E892}';
@@ -136,8 +129,8 @@ pub fn pill(t: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32| a + (b - a) * t;
     let (w, h) = (lerp(COLLAPSED.0, EXPANDED.0), lerp(COLLAPSED.1, EXPANDED.1));
-    // Fully round when collapsed, a soft 22 DIP card when expanded.
-    (w, h, lerp(COLLAPSED.1 / 2.0, 22.0))
+    // Soft macOS-notch corners when collapsed, a 24 DIP card when expanded.
+    (w, h, lerp(10.0, 24.0))
 }
 
 /// Pure: opacity of the compact (`expanded = false`) or expanded contents.
@@ -190,6 +183,65 @@ pub fn control_rects(art_w: f32) -> [(f32, f32, f32, f32); 3] {
     let y = TOP_GAP + 66.0;
     let r = |i: f32| (left + i * 44.0, y, left + i * 44.0 + 36.0, y + 32.0);
     [r(0.0), r(1.0), r(2.0)]
+}
+
+/// The notch outline: a flat top along the screen edge with outward
+/// quarter-circle "ears" of [`EAR`], straight sides, and bottom corners of
+/// radius `r` (clamped to fit).
+fn notch_geometry(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    left: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+) -> Result<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_SWEEP_DIRECTION,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    };
+    let r = r.min(h - EAR).min(w / 2.0).max(0.0);
+    let (right, bottom) = (left + w, top + h);
+    let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let arc = |x: f32, y: f32, rad: f32, dir: D2D1_SWEEP_DIRECTION| D2D1_ARC_SEGMENT {
+        point: v(x, y),
+        size: D2D_SIZE_F {
+            width: rad,
+            height: rad,
+        },
+        rotationAngle: 0.0,
+        sweepDirection: dir,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    // SAFETY: a fresh path geometry and its sink, closed before returning.
+    unsafe {
+        let geom = factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(v(left - EAR, top), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddArc(&arc(left, top + EAR, EAR, D2D1_SWEEP_DIRECTION_CLOCKWISE));
+        sink.AddLine(v(left, bottom - r));
+        sink.AddArc(&arc(
+            left + r,
+            bottom,
+            r,
+            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+        ));
+        sink.AddLine(v(right - r, bottom));
+        sink.AddArc(&arc(
+            right,
+            bottom - r,
+            r,
+            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+        ));
+        sink.AddLine(v(right, top + EAR));
+        sink.AddArc(&arc(right + EAR, top, EAR, D2D1_SWEEP_DIRECTION_CLOCKWISE));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom)
+    }
 }
 
 struct IslandData {
@@ -359,24 +411,36 @@ impl IslandData {
         let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     }
 
-    /// Notification progress as seen on screen: it steps aside while the
-    /// player card is expanded.
+    /// Notification progress: how far the notch has turned into the
+    /// notification card.
     fn notif_visible(&self) -> f32 {
         if self.notif.borrow().is_none() {
             return 0.0;
         }
-        self.n_t.get() * (1.0 - self.t.get())
+        self.n_t.get()
     }
 
-    /// Current pill rectangles (DIPs): player, notification.
-    fn rects(&self) -> (Option<Span>, Option<Span>) {
-        let (w, h, _) = self.pill_now();
+    /// The one notch (DIPs) and its bottom radius, or `None` when hidden.
+    fn notch_now(&self) -> Option<(f32, f32, f32, f32)> {
         let has_player = self.now.borrow().is_some();
         let nv = self.notif_visible();
-        let (pl, nl, nw) = group(has_player.then_some(w), nv);
+        if !has_player && nv <= 0.0 {
+            return None;
+        }
+        let (w, h, r) = notch(has_player.then(|| self.pill_now()), nv);
+        Some((centred(w), w, h, r))
+    }
+
+    /// Player and notification spans: both are the same notch now.
+    fn rects(&self) -> (Option<Span>, Option<Span>) {
+        let Some((l, w, h, _)) = self.notch_now() else {
+            return (None, None);
+        };
+        let has_player = self.now.borrow().is_some();
+        let nv = self.notif_visible();
         (
-            has_player.then_some((pl, w, h)),
-            (nv > 0.0).then_some((nl, nw, NOTIF.1)),
+            has_player.then_some((l, w, h)),
+            (nv > 0.0).then_some((l, w, h)),
         )
     }
 
@@ -417,34 +481,17 @@ impl IslandData {
     /// Clip the window to the current pill and redraw.
     fn apply(&self) {
         let s = self.scale();
-        let (_, _, r) = self.pill_now();
-        let (player, notif) = self.rects();
         let px = |v: f32| (v * s).round() as i32;
-        let top = px(TOP_GAP);
-        // Extend above the window so the top corners are cut off flat
-        // (attached to the screen edge) and only the bottom ones round.
-        let shape = |left: f32, w: f32, h: f32, rad: f32| {
-            let d = px(2.0 * rad);
-            // SAFETY: creates a region we own until handed to the window.
-            unsafe {
-                CreateRoundRectRgn(px(left), top - d, px(left + w) + 1, top + px(h) + 1, d, d)
-            }
-        };
-        // SAFETY: the combined region is handed to the window, which then owns
-        // it; the source regions are deleted after combining.
+        // SAFETY: the region is handed to the window, which then owns it. A
+        // plain rectangle around the notch and its ears: the outline itself
+        // is drawn anti-aliased, and pixels outside it are transparent.
         unsafe {
-            let region = CreateRectRgn(0, 0, 0, 0);
-            for (l, w, h, rad) in [
-                player.map(|(l, w, h)| (l, w, h, r)),
-                notif.map(|(l, w, h)| (l, w, h, NOTIF_R)),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let part = shape(l, w, h, rad);
-                CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
-                let _ = DeleteObject(HGDIOBJ(part.0));
-            }
+            let region = match self.notch_now() {
+                Some((l, w, h, _)) => {
+                    CreateRectRgn(px(l - EAR), 0, px(l + w + EAR) + 1, px(TOP_GAP + h) + 1)
+                }
+                None => CreateRectRgn(0, 0, 0, 0),
+            };
             SetWindowRgn(self.hwnd, Some(region), true);
         }
         let _ = self.draw();
@@ -512,10 +559,11 @@ impl IslandData {
         let s = self.scale();
         let g = &self.gfx;
         let t = self.t.get();
-        let (w, h, radius) = self.pill_now();
+        let (left, w, h, radius) = self.notch_now().unwrap_or((0.0, 0.0, 0.0, 0.0));
         let (player_rect, notif_rect) = self.rects();
         let has_player = player_rect.is_some();
-        let left = player_rect.map(|p| p.0).unwrap_or(0.0);
+        // Player contents fade out while the notch shows a notification.
+        let pa = 1.0 - ((self.notif_visible() - 0.0) * 2.0).clamp(0.0, 1.0);
         let top = TOP_GAP;
         let now = self.now.borrow().clone().unwrap_or_default();
         let white = D2D1_COLOR_F {
@@ -551,12 +599,11 @@ impl IslandData {
                 b: 0.0,
                 a: 1.0,
             };
-            // Rounded rect extended above the top edge: flat top, round bottom.
-            if has_player {
-                dc.FillRoundedRectangle(
-                    &rr(left, top - radius, left + w, top + h, radius),
-                    &dc.CreateSolidColorBrush(&black, None)?,
-                );
+            // The notch: flat along the screen edge with flared ears,
+            // rounded bottom corners, anti-aliased.
+            let notch_geom = notch_geometry(&dc.GetFactory()?, left, top, w, h, radius)?;
+            if w > 0.0 {
+                dc.FillGeometry(&notch_geom, &dc.CreateSolidColorBrush(&black, None)?, None);
             }
             let brush = |a: f32| -> Result<ID2D1SolidColorBrush> {
                 dc.CreateSolidColorBrush(&D2D1_COLOR_F { a, ..white }, None)
@@ -612,7 +659,7 @@ impl IslandData {
             };
 
             // Compact contents.
-            let a = content_alpha(t, false);
+            let a = content_alpha(t, false) * pa;
             if has_player && a > 0.0 {
                 let cy = top + h / 2.0;
                 draw_art(
@@ -670,7 +717,7 @@ impl IslandData {
             }
 
             // Expanded contents.
-            let a = content_alpha(t, true);
+            let a = content_alpha(t, true) * pa;
             if has_player && a > 0.0 {
                 // Album glow: the artwork, heavily blurred and dimmed, filling
                 // the card behind everything else.
@@ -685,13 +732,7 @@ impl IslandData {
                         D2D1_PROPERTY_TYPE_FLOAT,
                         &28.0f32.to_le_bytes(),
                     )?;
-                    let card = dc.GetFactory()?.CreateRoundedRectangleGeometry(&rr(
-                        left,
-                        top - radius,
-                        left + w,
-                        top + h,
-                        radius,
-                    ))?;
+                    let card = notch_geom.clone();
                     let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
                         contentBounds: D2D_RECT_F {
                             left,
@@ -733,8 +774,8 @@ impl IslandData {
                     dc.PopLayer();
                     drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
                     // Dim it so white text stays readable on any artwork.
-                    dc.FillRoundedRectangle(
-                        &rr(left, top - radius, left + w, top + h, radius),
+                    dc.FillGeometry(
+                        &notch_geom,
                         &dc.CreateSolidColorBrush(
                             &D2D1_COLOR_F {
                                 r: 0.0,
@@ -744,6 +785,7 @@ impl IslandData {
                             },
                             None,
                         )?,
+                        None,
                     );
                 }
                 let art_w = art_frame_width(self.art_aspect.get());
@@ -847,13 +889,9 @@ impl IslandData {
                     dc.SetTransform(&old);
                 }
             }
-            // Notification pill: app icon, "App · Title", body.
+            // Notification inside the same notch: app icon, "App · Title", body.
             if let (Some((nl, nw, nh)), Some(n)) = (notif_rect, self.notif.borrow().clone()) {
-                dc.FillRoundedRectangle(
-                    &rr(nl, top - NOTIF_R, nl + nw, top + nh, NOTIF_R),
-                    &dc.CreateSolidColorBrush(&black, None)?,
-                );
-                // Contents fade in once the pill has mostly grown.
+                // Contents fade in once the notch has mostly reshaped.
                 let ca = ((self.notif_visible() - 0.5) * 2.0).clamp(0.0, 1.0);
                 if ca > 0.0 {
                     dc.PushAxisAlignedClip(
@@ -866,10 +904,10 @@ impl IslandData {
                         Default::default(),
                     );
                     let icon_rect = D2D_RECT_F {
-                        left: nl + 12.0,
-                        top: top + (nh - 24.0) / 2.0,
-                        right: nl + 36.0,
-                        bottom: top + (nh + 24.0) / 2.0,
+                        left: nl + 18.0,
+                        top: top + (nh - 32.0) / 2.0,
+                        right: nl + 50.0,
+                        bottom: top + (nh + 32.0) / 2.0,
                     };
                     match self
                         .notif_icon
@@ -890,12 +928,12 @@ impl IslandData {
                             &brush(0.2 * ca)?,
                         ),
                     }
-                    let tx = nl + 46.0;
+                    let tx = nl + 62.0;
                     dc.PushAxisAlignedClip(
                         &D2D_RECT_F {
                             left: tx,
                             top,
-                            right: nl + nw - 14.0,
+                            right: nl + nw - 20.0,
                             bottom: top + nh,
                         },
                         Default::default(),
@@ -909,7 +947,7 @@ impl IslandData {
                     dc.DrawTextLayout(
                         Vector2 {
                             X: tx,
-                            Y: top + 6.0,
+                            Y: top + nh / 2.0 - 19.0,
                         },
                         &hl,
                         &brush(ca)?,
@@ -919,7 +957,7 @@ impl IslandData {
                     dc.DrawTextLayout(
                         Vector2 {
                             X: tx,
-                            Y: top + 24.0,
+                            Y: top + nh / 2.0 + 1.0,
                         },
                         &bl,
                         &brush(0.7 * ca)?,
@@ -940,7 +978,10 @@ impl IslandData {
         let (player, notif) = self.rects();
         let inside =
             |r: Option<Span>| r.is_some_and(|(l, w, h)| x >= l && x < l + w && y < TOP_GAP + h);
-        if inside(player) {
+        // One notch: while it shows a notification, clicks go to that.
+        if self.notif_visible() > 0.5 && inside(notif) {
+            Some(false)
+        } else if inside(player) {
             Some(true)
         } else if inside(notif) {
             Some(false)
@@ -1237,8 +1278,8 @@ mod tests {
 
     #[test]
     fn pill_morphs_between_states() {
-        assert_eq!(pill(0.0), (COLLAPSED.0, COLLAPSED.1, COLLAPSED.1 / 2.0));
-        assert_eq!(pill(1.0), (EXPANDED.0, EXPANDED.1, 22.0));
+        assert_eq!(pill(0.0), (COLLAPSED.0, COLLAPSED.1, 10.0));
+        assert_eq!(pill(1.0), (EXPANDED.0, EXPANDED.1, 24.0));
         let (w, h, _) = pill(0.5);
         assert!(w > COLLAPSED.0 && w < EXPANDED.0 && h > COLLAPSED.1 && h < EXPANDED.1);
         assert!(
@@ -1289,25 +1330,23 @@ mod tests {
     }
 
     #[test]
-    fn group_centres_player_and_notification_together() {
-        let pw = COLLAPSED.0;
-        // Nothing to show: the player alone is centred.
-        let (pl, _, nw) = group(Some(pw), 0.0);
-        assert_eq!((pl, nw), ((WINDOW_W - pw) / 2.0, 0.0));
-        // Fully shown: both pills centred as a group, gap between them.
-        let (pl, nl, nw) = group(Some(pw), 1.0);
-        assert_eq!(nw, NOTIF.0);
-        assert_eq!(nl, pl + pw + GROUP_GAP);
-        assert!(
-            (pl - (WINDOW_W - (nl + nw))).abs() < 1e-3,
-            "symmetric margins"
+    fn one_notch_morphs_into_the_notification() {
+        let player = pill(0.0);
+        assert_eq!(
+            notch(Some(player), 0.0),
+            player,
+            "no notification: the player"
         );
-        // No media: the notification alone is centred.
-        let (_, nl, nw) = group(None, 1.0);
-        assert_eq!(nl, (WINDOW_W - nw) / 2.0);
-        // Everything fits in the window, even with the expanded card.
-        let (pl, nl, nw) = group(Some(EXPANDED.0), 1.0);
-        assert!(pl >= 0.0 && nl + nw <= WINDOW_W);
+        assert_eq!(notch(Some(player), 1.0), (NOTIF.0, NOTIF.1, NOTIF_R));
+        let (w, h, _) = notch(Some(player), 0.5);
+        assert!(w > player.0 && w < NOTIF.0 && h > player.1 && h < NOTIF.1);
+        // Nothing playing: grows out of a stub, ends as the same card.
+        assert_eq!(notch(None, 1.0), (NOTIF.0, NOTIF.1, NOTIF_R));
+        // Centred, and the ears fit inside the window.
+        for (w, _, _) in [notch(Some(pill(1.0)), 0.0), notch(None, 1.0)] {
+            let l = centred(w);
+            assert!(l - EAR >= 0.0 && l + w + EAR <= WINDOW_W);
+        }
     }
 
     #[test]
