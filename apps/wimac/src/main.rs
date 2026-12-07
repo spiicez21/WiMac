@@ -14,6 +14,11 @@
 //! - `--no-ui`: run headless, without the bar.
 //!
 //! Exit codes: 0 ok, 1 failure, 2 bad arguments, 3 already running, 4 not running.
+//!
+//! A GUI-subsystem program, so starting WiMac from the Start menu or setup
+//! opens no console window (closing one used to quit WiMac). When run from a
+//! terminal it attaches to that terminal, so messages and Ctrl+C still work.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -104,6 +109,12 @@ fn unix_now() -> u64 {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: no preconditions; fails harmlessly when there is no parent console.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -197,6 +208,18 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
             } else {
                 bar_host::BarHost::new(&paths, args.data_dir.clone())
             };
+            // A taskbar hidden by an earlier run that ended abnormally comes
+            // back before anything else starts (ADR-015).
+            let taskbar_state = paths
+                .config_file()
+                .parent()
+                .map(wimac_platform::win::taskbar::state_file);
+            let restore_taskbar = || {
+                if let Some(s) = &taskbar_state {
+                    wimac_platform::win::taskbar::restore(s);
+                }
+            };
+            restore_taskbar();
             if let Some(b) = bar.as_mut() {
                 b.start();
             }
@@ -204,6 +227,9 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
                 match event_loop.wait(bar.as_ref().and_then(|b| b.handle())) {
                     win::LoopEvent::Stop(r) => break r,
                     win::LoopEvent::ChildExited => {
+                        // The bar is gone (quit or crash): never leave the
+                        // desktop without a taskbar. A restarted bar hides it again.
+                        restore_taskbar();
                         if let Some(b) = bar.as_mut() {
                             b.on_exit(&event_loop);
                         }
@@ -219,6 +245,7 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
             if let Some(b) = bar.as_mut() {
                 b.stop(&event_loop);
             }
+            restore_taskbar();
             reason
         }
         Err(e) => {

@@ -51,6 +51,27 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Is there an Installed-apps entry for WiMac under HKCU?
+pub fn uninstall_entry_exists() -> bool {
+    use windows::Win32::System::Registry::{KEY_READ, RegOpenKeyExW};
+    let mut key = HKEY::default();
+    // SAFETY: read-only open of a fixed key; closed right after.
+    unsafe {
+        let ok = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(crate::plan::UNINSTALL_KEY),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+        .is_ok();
+        if ok {
+            let _ = RegCloseKey(key);
+        }
+        ok
+    }
+}
+
 /// The real machine.
 pub struct Win;
 

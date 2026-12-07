@@ -71,6 +71,30 @@ mod app {
         p.config_file().parent().map(|d| d.to_path_buf())
     }
 
+    /// Append a line to `%TEMP%\wimac-setup.log` (paths and decisions only;
+    /// no personal data beyond the install folder).
+    fn log(line: &str) {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("wimac-setup.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{secs}] {line}");
+        }
+    }
+
+    /// Already installed: the program is in `dir`, or Windows lists WiMac
+    /// under Installed apps.
+    fn installed(dir: &Path) -> bool {
+        dir.join("wimac.exe").is_file() || crate::win::uninstall_entry_exists()
+    }
+
     fn launch(dir: &Path) {
         let _ = std::process::Command::new(dir.join("wimac.exe")).spawn();
     }
@@ -117,7 +141,16 @@ mod app {
                 }
             };
         }
-        let upgrade = dir.join("wimac.exe").is_file();
+        let upgrade = installed(dir);
+        log(&format!(
+            "setup {} from {}: install dir {} (wimac.exe present: {}), upgrade: {upgrade}",
+            wimac_core::version::version(),
+            std::env::current_exe()
+                .map(|e| e.display().to_string())
+                .unwrap_or_default(),
+            dir.display(),
+            dir.join("wimac.exe").is_file(),
+        ));
         let make = options.clone();
         let work: wizard::Work = Box::new(move |c: Choices| {
             plan::install(&mut crate::win::Win, &make(c.start_at_login))
@@ -131,7 +164,16 @@ mod app {
             launch: true,
             remove_data: false,
         };
-        match wizard::run(mode, defaults, work) {
+        let result = wizard::run(mode, defaults, work);
+        log(&format!(
+            "install finished: {}",
+            if result.is_some() {
+                "ok"
+            } else {
+                "cancelled or failed"
+            }
+        ));
+        match result {
             Some(c) => {
                 if c.launch {
                     launch(dir);

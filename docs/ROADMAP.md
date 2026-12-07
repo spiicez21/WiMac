@@ -53,13 +53,14 @@ Milestones are capability-based. Do not move forward just because a calendar dat
 **Exit:** window actions are reliable and limitations are documented.
 
 ## M5 - Settings and polish
-- [ ] Settings UI.
-- [ ] Light/dark themes.
-- [ ] Accent and transparency controls.
-- [ ] Notification integration investigation.
-- [ ] Installer and uninstaller.
-- [ ] Diagnostics export.
-- [ ] Performance profiling and regression baseline.
+- [x] Settings UI (WiMac Settings, Win+Alt+,; #41).
+- [x] Light/dark themes.
+- [x] Accent and transparency controls.
+- [x] Notification integration investigation: the island shows notifications; unpackaged apps get no change event, so WiMac re-reads adaptively (docs/PERFORMANCE.md).
+- [x] Installer and uninstaller: per-user setup window, no admin (#44, docs/INSTALL.md).
+- [x] Diagnostics export (#42).
+- [x] Performance profiling and regression baseline (#43, scripts/perf-baseline.ps1).
+- [x] Opt-in hiding of the Windows taskbar with automatic restore (#45, ADR-015).
 
 **Exit:** usable MVP with documented install, update, uninstall, and recovery.
 

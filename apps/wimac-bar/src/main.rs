@@ -6,6 +6,9 @@
 //!
 //! Flags: `--data-dir <path>` (reads `config.toml` there; never writes it) and
 //! `--exit-after-secs <n>` for tests and measurement.
+//!
+//! A GUI-subsystem program: it never opens a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod appbar;
@@ -459,6 +462,16 @@ mod app {
             })
             .map_err(to_error)?;
         let mut config = read_config(args.data_dir.clone());
+        // Opt-in: keep the Windows taskbar hidden while the bar runs (ADR-015).
+        let taskbar_state = paths
+            .config_file()
+            .parent()
+            .map(wimac_platform::win::taskbar::state_file)
+            .unwrap_or_default();
+        let mut taskbar = config
+            .general
+            .hide_taskbar
+            .then(|| wimac_platform::win::taskbar::TaskbarHider::new(taskbar_state.clone()));
         phase("instance+cfg");
         enable_per_monitor_dpi_awareness();
         // SAFETY: querying the current module handle has no preconditions.
@@ -724,6 +737,14 @@ mod app {
                     crate::settings::WM_APP_CONFIG => {
                         // Settings changed: reload and rebuild every surface.
                         config = read_config(args.data_dir.clone());
+                        if config.general.hide_taskbar != taskbar.is_some() {
+                            // Dropping the hider shows the taskbar again.
+                            taskbar = config.general.hide_taskbar.then(|| {
+                                wimac_platform::win::taskbar::TaskbarHider::new(
+                                    taskbar_state.clone(),
+                                )
+                            });
+                        }
                         if wants_notifs(&config) != notifications.is_some() {
                             notifications = wants_notifs(&config)
                                 .then(|| crate::notify::Notifications::start(ui_thread));

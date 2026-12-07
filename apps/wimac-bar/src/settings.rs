@@ -87,6 +87,8 @@ pub enum Key {
     DockEnabled,
     /// dock.auto_hide
     DockAutoHide,
+    /// general.hide_taskbar
+    HideTaskbar,
     /// island.enabled
     Island,
     /// island.notifications
@@ -190,6 +192,11 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                         },
                     ),
                 ),
+                row(
+                    Key::HideTaskbar,
+                    "Hide the Windows taskbar",
+                    Control::Toggle(c.general.hide_taskbar),
+                ),
             ],
         ),
         (
@@ -239,6 +246,7 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
         Key::DockAutoHide => {
             c.dock.auto_hide = [AutoHide::Smart, AutoHide::Always, AutoHide::Never][index.min(2)]
         }
+        Key::HideTaskbar => c.general.hide_taskbar = !c.general.hide_taskbar,
         Key::Island => c.island.enabled = !c.island.enabled,
         Key::Notifications => c.island.notifications = !c.island.notifications,
         Key::OpenConfig | Key::ExportDiagnostics => return false,

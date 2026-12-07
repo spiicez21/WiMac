@@ -52,6 +52,9 @@ impl Default for Config {
 pub struct General {
     /// Start with optional modules and effects disabled.
     pub safe_mode: bool,
+    /// Hide the Windows taskbar while WiMac runs (opt-in; restored on quit,
+    /// crash and safe mode; see ADR-015).
+    pub hide_taskbar: bool,
 }
 
 /// Visual settings.

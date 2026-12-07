@@ -312,7 +312,7 @@ fn palette(dark: bool, glass: bool) -> Palette {
     let a = |x: f32| if glass { x } else { 1.0 };
     if dark {
         Palette {
-            base: col(28, 28, 32, a(0.74)),
+            base: col(28, 28, 32, a(0.46)),
             sidebar: col(255, 255, 255, 0.035),
             text: col(255, 255, 255, 0.92),
             secondary: col(255, 255, 255, 0.60),
@@ -325,7 +325,7 @@ fn palette(dark: bool, glass: bool) -> Palette {
         }
     } else {
         Palette {
-            base: col(250, 250, 252, a(0.80)),
+            base: col(250, 250, 252, a(0.55)),
             sidebar: col(0, 0, 0, 0.03),
             text: col(0, 0, 0, 0.86),
             secondary: col(0, 0, 0, 0.55),
