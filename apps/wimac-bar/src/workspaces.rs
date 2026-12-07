@@ -44,6 +44,8 @@ pub struct Desktops {
     pub names: Vec<String>,
     /// Index of the current desktop.
     pub current: usize,
+    /// Registry IDs, in the same order (for matching windows to desktops).
+    pub ids: Vec<[u8; 16]>,
 }
 
 /// Pure: split `VirtualDesktopIDs` into 16-byte desktop IDs (a trailing
@@ -168,7 +170,11 @@ pub fn read() -> Option<Desktops> {
         .enumerate()
         .map(|(i, id)| read_name(id).unwrap_or_else(|| format!("Desktop {}", i + 1)))
         .collect();
-    Some(Desktops { names, current })
+    Some(Desktops {
+        names,
+        current,
+        ids,
+    })
 }
 
 thread_local! {
