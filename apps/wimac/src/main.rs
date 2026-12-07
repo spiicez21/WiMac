@@ -9,6 +9,7 @@
 //! - `--data-dir <path>`: data directory (default `%LOCALAPPDATA%\WiMac`).
 //! - `--safe-mode`: disable optional modules and effects for this run.
 //! - `--quit` / `--restart`: ask the running core to quit or restart.
+//! - `--today`: open the bar's Today panel (WiMac starts if it isn't running).
 //!   `--restart` with no running core simply starts one.
 //! - `--exit-after-secs <n>`: stop after n seconds (tests, diagnostics).
 //! - `--no-ui`: run headless, without the bar.
@@ -45,6 +46,8 @@ const EXIT_NOT_RUNNING: u8 = 4;
 enum Command {
     Quit,
     Restart,
+    /// Open the bar's Today panel (used by the desktop right-click menu).
+    Today,
 }
 
 /// Command-line options.
@@ -95,6 +98,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--no-ui" => args.no_ui = true,
             "--quit" => set_command(&mut args, Command::Quit)?,
             "--restart" => set_command(&mut args, Command::Restart)?,
+            "--today" => set_command(&mut args, Command::Today)?,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -145,6 +149,7 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
     let base = paths.instance_name();
     let quit_name = format!("{base}.quit");
     let restart_name = format!("{base}.restart");
+    let today_name = format!("{base}.Bar.today");
 
     // Before touching config or logs, make sure we are the only core for this data dir.
     let instance = match acquire_instance(&base) {
@@ -153,6 +158,7 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
             let target = match args.command {
                 Some(Command::Quit) => &quit_name,
                 Some(Command::Restart) => &restart_name,
+                Some(Command::Today) => &today_name,
                 None => {
                     eprintln!("wimac: already running for {}", paths.root.display());
                     return ExitCode::from(EXIT_ALREADY_RUNNING);
@@ -391,6 +397,14 @@ mod tests {
         assert_eq!(a.exit_after_secs, Some(3));
         assert!(a.safe_mode);
         assert_eq!(args(&["--quit"]).expect("ok").command, Some(Command::Quit));
+        assert_eq!(
+            args(&["--today"]).expect("ok").command,
+            Some(Command::Today)
+        );
+        assert!(
+            args(&["--today", "--quit"]).is_err(),
+            "one command at a time"
+        );
         assert!(args(&[]).expect("ok").data_dir.is_none());
     }
 

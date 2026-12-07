@@ -20,6 +20,7 @@ Run `wimac-setup.exe` from the package folder. A setup window (rounded, frosted-
 | Start-menu shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WiMac.lnk` |
 | Installed-apps entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\WiMac` |
 | Start at sign-in (only if chosen) | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `WiMac` |
+| Desktop right-click "WiMac widgets" (only if turned on in Settings) | `HKCU\Software\Classes\DesktopBackground\Shell\WiMacWidgets` |
 
 Settings and logs live separately in `%LOCALAPPDATA%\WiMac\` and are created by WiMac itself, not by setup.
 

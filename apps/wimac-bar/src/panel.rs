@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
 };
-use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, IDWriteTextLayout};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -171,6 +171,8 @@ struct Mixer {
     apps: Vec<AppVolume>,
 }
 const GLYPH_BACK: char = '\u{E72B}';
+/// Today panel refresh timer id.
+const TODAY_TIMER: usize = 7;
 const GLYPH_LOCK: char = '\u{E72E}';
 /// Wi-Fi signal glyphs for 1..=4 bars.
 const GLYPH_WIFI_BARS: [char; 4] = ['\u{E872}', '\u{E873}', '\u{E874}', '\u{E701}'];
@@ -204,6 +206,41 @@ pub enum PanelKind {
     Volume = 1,
     /// Wi-Fi, Bluetooth, volume, battery, settings.
     Control = 2,
+    /// Calendar and system figures (opt-in widgets).
+    Today = 3,
+}
+
+/// Today panel geometry (DIPs).
+const TODAY_W: f32 = 300.0;
+const CAL_CELL_H: f32 = 30.0;
+const STAT_ROW_H: f32 = 24.0;
+
+/// Pure: Today panel rectangles: (previous month, next month, calendar grid
+/// origin and cell width, stats card, notification-centre button), and the
+/// panel height.
+fn today_layout() -> (Rect, Rect, (f32, f32, f32), Rect, Rect, f32) {
+    let w = TODAY_W;
+    let header = (PAD, PAD + 30.0);
+    let prev = (w - PAD - 64.0, header.0, w - PAD - 34.0, header.1);
+    let next = (w - PAD - 30.0, header.0, w - PAD, header.1);
+    let cell_w = (w - 2.0 * PAD) / 7.0;
+    let grid_top = header.1 + 30.0;
+    let grid_bottom = grid_top + 6.0 * CAL_CELL_H;
+    let stats = (
+        PAD,
+        grid_bottom + 10.0,
+        w - PAD,
+        grid_bottom + 10.0 + 4.0 * STAT_ROW_H + 12.0,
+    );
+    let button = (PAD, stats.3 + 10.0, w - PAD, stats.3 + 10.0 + 36.0);
+    (
+        prev,
+        next,
+        (PAD, grid_top, cell_w),
+        stats,
+        button,
+        button.3 + PAD,
+    )
 }
 
 impl PanelKind {
@@ -212,6 +249,7 @@ impl PanelKind {
         match v {
             1 => Some(Self::Volume),
             2 => Some(Self::Control),
+            3 => Some(Self::Today),
             _ => None,
         }
     }
@@ -222,6 +260,7 @@ impl PanelKind {
             // Initial size; the mixer re-fits itself to its content on open.
             Self::Volume => (340.0, 120.0),
             Self::Control => (340.0, PAD + 2.0 * TILE_H + 8.0 + 8.0 + ROW_H + FOOTER_H),
+            Self::Today => (TODAY_W, today_layout().5),
         }
     }
 
@@ -230,6 +269,7 @@ impl PanelKind {
         match self {
             Self::Volume => w!("Volume"),
             Self::Control => w!("Control Center"),
+            Self::Today => w!("Today"),
         }
     }
 }
@@ -426,6 +466,18 @@ fn layout(kind: PanelKind) -> Layout {
         )
     };
     match kind {
+        // No volume controls: park them off the panel.
+        PanelKind::Today => Layout {
+            mute: (-100.0, -100.0, -99.0, -99.0),
+            track: (-100.0, -99.0, -100.0),
+            wifi: None,
+            wifi_more: None,
+            bt_more: None,
+            bluetooth: None,
+            settings: None,
+            hotspot: None,
+            cast: None,
+        },
         PanelKind::Volume => {
             let (mute, track) = row(kind.size().1 / 2.0);
             Layout {
@@ -502,6 +554,9 @@ struct PanelData {
     /// Accessible name (panel + focused control), read by the UIA provider.
     name: std::sync::Arc<std::sync::Mutex<String>>,
     provider: IRawElementProviderSimple,
+    /// Today panel: months away from the current one, and the latest figures.
+    month_offset: Cell<i32>,
+    stats: Cell<crate::today::Stats>,
 }
 
 impl PanelData {
@@ -547,6 +602,7 @@ impl PanelData {
     fn draw(&self) -> Result<()> {
         match self.page.get() {
             Page::Main if self.kind == PanelKind::Volume => self.draw_mixer(),
+            Page::Main if self.kind == PanelKind::Today => self.draw_today(),
             Page::Main => self.draw_main(),
             Page::Wifi | Page::Bluetooth | Page::Devices(_) => self.draw_list(),
         }
@@ -816,6 +872,9 @@ impl PanelData {
         }
         if self.kind == PanelKind::Volume {
             return self.pointer_mixer(msg, x, y);
+        }
+        if self.kind == PanelKind::Today {
+            return self.pointer_today(msg, x, y);
         }
         let l = layout(self.kind);
         let (tl, tr, ty) = l.track;
@@ -1317,6 +1376,227 @@ impl PanelData {
         (lead, w - PAD - VALUE_W - 6.0)
     }
 
+    fn pointer_today(&self, msg: u32, x: f32, y: f32) -> Action {
+        if msg != WM_LBUTTONDOWN {
+            return Action::None;
+        }
+        let (prev, next, _, _, button, _) = today_layout();
+        if contains(prev, x, y) {
+            self.month_offset.set(self.month_offset.get() - 1);
+            Action::Redraw
+        } else if contains(next, x, y) {
+            self.month_offset.set(self.month_offset.get() + 1);
+            Action::Redraw
+        } else if contains(button, x, y) {
+            // SAFETY: static URI; no owner window needed.
+            let _ = unsafe {
+                windows::Win32::UI::Shell::ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-actioncenter:"),
+                    None,
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                )
+            };
+            Action::Close
+        } else {
+            Action::None
+        }
+    }
+
+    fn draw_today(&self) -> Result<()> {
+        let c = &self.colors;
+        let g = &self.gfx;
+        let s = self.scale();
+        let (w, h) = self.kind.size();
+        let (prev, next, (gx, gy, cell_w), stats_r, button, _) = today_layout();
+        let (ty, tm, td) = crate::today::today();
+        let (y, m) = crate::today::add_months(ty, tm, self.month_offset.get());
+        let grid = crate::today::month_grid(y, m);
+        let st = self.stats.get();
+        let mut offset = POINT::default();
+        // SAFETY: paired BeginDraw/EndDraw; the context is used only in between.
+        unsafe {
+            let dc: ID2D1DeviceContext = self.surface.borrow().BeginDraw(None, &mut offset)?;
+            dc.SetDpi(self.dpi as f32, self.dpi as f32);
+            dc.SetTransform(&Matrix3x2::translation(
+                offset.x as f32 / s,
+                offset.y as f32 / s,
+            ));
+            dc.Clear(Some(&D2D1_COLOR_F::default()));
+            let b = |col: &D2D1_COLOR_F| dc.CreateSolidColorBrush(col, None);
+            let rr = |r: Rect, rad: f32| D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.0,
+                    top: r.1,
+                    right: r.2,
+                    bottom: r.3,
+                },
+                radiusX: rad,
+                radiusY: rad,
+            };
+            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+            let (text_b, sec_b, stroke_b) = (b(&c.text)?, b(&c.text_secondary)?, b(&c.stroke)?);
+            let half = 0.5 / s;
+            dc.FillRoundedRectangle(&rr((0.0, 0.0, w, h), 8.0), &b(&c.fill)?);
+            dc.DrawRoundedRectangle(
+                &rr((half, half, w - half, h - half), 8.0),
+                &stroke_b,
+                1.0 / s,
+                None,
+            );
+            // Text centred in a rect.
+            let centre = |t: &str,
+                          r: Rect,
+                          fmt: &IDWriteTextFormat,
+                          br: &ID2D1SolidColorBrush|
+             -> Result<()> {
+                let (l, lw, lh) = g.layout(t, fmt)?;
+                dc.DrawTextLayout(
+                    at((r.0 + r.2 - lw) / 2.0, (r.1 + r.3 - lh) / 2.0),
+                    &l,
+                    br,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                Ok(())
+            };
+
+            // Header: "December 2026" and month arrows.
+            let (hl, _, hh) = g.layout(
+                &format!("{} {y}", crate::today::MONTHS[(m - 1) as usize]),
+                &g.label,
+            )?;
+            dc.DrawTextLayout(
+                at(PAD + 4.0, (prev.1 + prev.3 - hh) / 2.0),
+                &hl,
+                &text_b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            let control_fill = b(&c.control_fill)?;
+            for (r, glyph) in [(prev, '\u{E76B}'), (next, GLYPH_CHEVRON)] {
+                dc.FillRoundedRectangle(&rr(r, 4.0), &control_fill);
+                centre(&glyph.to_string(), r, &g.icons, &sec_b)?;
+            }
+
+            // Weekday header and the month grid; today in an accent circle.
+            for (i, wd) in crate::today::WEEKDAYS.iter().enumerate() {
+                let x = gx + i as f32 * cell_w;
+                centre(wd, (x, gy - 26.0, x + cell_w, gy - 4.0), &g.regular, &sec_b)?;
+            }
+            let is_this_month = (y, m) == (ty, tm);
+            let accent_b = b(&c.accent)?;
+            let on_accent = b(&c.text_on_accent)?;
+            for (i, day) in grid.iter().enumerate() {
+                let Some(day) = day else { continue };
+                let (col, row) = ((i % 7) as f32, (i / 7) as f32);
+                let r = (
+                    gx + col * cell_w,
+                    gy + row * CAL_CELL_H,
+                    gx + (col + 1.0) * cell_w,
+                    gy + (row + 1.0) * CAL_CELL_H,
+                );
+                let today = is_this_month && *day == td;
+                if today {
+                    let (cx, cy) = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+                    dc.FillEllipse(
+                        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                            point: at(cx, cy),
+                            radiusX: 13.0,
+                            radiusY: 13.0,
+                        },
+                        &accent_b,
+                    );
+                }
+                let weekend = i % 7 >= 5;
+                let br = if today {
+                    &on_accent
+                } else if weekend {
+                    &sec_b
+                } else {
+                    &text_b
+                };
+                centre(&day.to_string(), r, &g.regular, br)?;
+            }
+
+            // System figures.
+            dc.FillRoundedRectangle(&rr(stats_r, 6.0), &control_fill);
+            let pct = |v: f32| format!("{}%", (v * 100.0).round() as u32);
+            // (label, value, meter fill, level input: usage, battery inverted).
+            let cpu = st.cpu.unwrap_or(0.0);
+            let mem = st.memory as f32 / 100.0;
+            let rows = [
+                (
+                    "CPU",
+                    st.cpu.map(pct).unwrap_or_else(|| "…".into()),
+                    cpu,
+                    cpu,
+                ),
+                ("Memory", format!("{}%", st.memory), mem, mem),
+                (
+                    "Battery",
+                    st.battery
+                        .map(|(p, ch)| format!("{p}%{}", if ch { " · charging" } else { "" }))
+                        .unwrap_or_else(|| "No battery".into()),
+                    st.battery.map(|(p, _)| f32::from(p) / 100.0).unwrap_or(0.0),
+                    st.battery
+                        .map(|(p, ch)| if ch { 0.0 } else { 1.0 - f32::from(p) / 100.0 })
+                        .unwrap_or(0.0),
+                ),
+                ("Up time", crate::today::format_uptime(st.uptime), -1.0, 0.0),
+            ];
+            let track = b(&c.stroke)?;
+            // Green / amber / red, readable in both themes.
+            let (ok_b, busy_b, high_b) = (
+                b(&rgba(0x3FB950, 1.0))?,
+                b(&rgba(0xE3A008, 1.0))?,
+                b(&rgba(0xF0524F, 1.0))?,
+            );
+            for (i, (label, value, frac, usage)) in rows.iter().enumerate() {
+                let ry = stats_r.1 + 6.0 + i as f32 * STAT_ROW_H;
+                let (ll, _, lh) = g.layout(label, &g.regular)?;
+                dc.DrawTextLayout(
+                    at(stats_r.0 + 12.0, ry + (STAT_ROW_H - lh) / 2.0),
+                    &ll,
+                    &sec_b,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                let (vl, vw, vh) = g.layout(value, &g.regular)?;
+                dc.DrawTextLayout(
+                    at(stats_r.2 - 12.0 - vw, ry + (STAT_ROW_H - vh) / 2.0),
+                    &vl,
+                    &text_b,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                // A thin meter between label and value.
+                if *frac >= 0.0 {
+                    let (bx0, bx1) = (stats_r.0 + 84.0, stats_r.0 + 160.0);
+                    let by = ry + STAT_ROW_H / 2.0 - 2.0;
+                    dc.FillRoundedRectangle(&rr((bx0, by, bx1, by + 4.0), 2.0), &track);
+                    let fill = match crate::today::level(*usage) {
+                        crate::today::Level::Ok => &ok_b,
+                        crate::today::Level::Busy => &busy_b,
+                        crate::today::Level::High => &high_b,
+                    };
+                    dc.FillRoundedRectangle(
+                        &rr(
+                            (bx0, by, bx0 + (bx1 - bx0) * frac.clamp(0.0, 1.0), by + 4.0),
+                            2.0,
+                        ),
+                        fill,
+                    );
+                }
+            }
+
+            // Notification centre.
+            dc.FillRoundedRectangle(&rr(button, 6.0), &control_fill);
+            centre("Notification center", button, &g.regular, &text_b)?;
+            self.draw_focus(&dc)?;
+            self.surface.borrow().EndDraw()?;
+        }
+        self.gfx.commit()
+    }
+
     fn draw_mixer(&self) -> Result<()> {
         let c = &self.colors;
         let g = &self.gfx;
@@ -1596,6 +1876,12 @@ impl PanelData {
                     out.push(item(s, "Settings".into(), None));
                 }
             }
+            Page::Main if self.kind == PanelKind::Today => {
+                let (prev, next, _, _, button, _) = today_layout();
+                out.push(item(prev, "Previous month".into(), None));
+                out.push(item(next, "Next month".into(), None));
+                out.push(item(button, "Open notification center".into(), None));
+            }
             Page::Main => {
                 for (entry, top) in self.mixer_entries() {
                     match entry {
@@ -1744,6 +2030,7 @@ impl PanelData {
             (_, Page::Devices(false)) => "Input devices",
             (PanelKind::Volume, _) => "Volume",
             (PanelKind::Control, _) => "Control Center",
+            (PanelKind::Today, _) => "Today",
         };
         *self.name.lock().unwrap_or_else(|p| p.into_inner()) = if label.is_empty() {
             title.to_string()
@@ -1920,6 +2207,7 @@ impl Panel {
         let name = std::sync::Arc::new(std::sync::Mutex::new(String::from(match kind {
             PanelKind::Volume => "Volume",
             PanelKind::Control => "Control Center",
+            PanelKind::Today => "Today",
         })));
         let backdrop_target = deps.backdrop.as_ref().and_then(|b| b.attach(hwnd).ok());
         let data = Box::into_raw(Box::new(PanelData {
@@ -1946,10 +2234,23 @@ impl Panel {
             focus: Cell::new(None),
             provider: crate::uia::BarProvider::create(hwnd, name.clone()),
             name,
+            month_offset: Cell::new(0),
+            stats: Cell::new(crate::today::Stats::default()),
         }));
         // SAFETY: `data` lives until Drop clears USERDATA and frees it.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+            if kind == PanelKind::Today {
+                crate::today::reset();
+                (*data).stats.set(crate::today::sample());
+                // CPU use needs a second sample; refresh every 2 s while open.
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(hwnd),
+                    TODAY_TIMER,
+                    2000,
+                    None,
+                );
+            }
             if kind == PanelKind::Volume {
                 (*data).load_mixer();
                 // Fit the window to the mixer's content.
@@ -2056,6 +2357,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         let _ =
             unsafe { PostThreadMessageW(d.owner_thread, WM_APP_CLOSE_PANEL, WPARAM(0), LPARAM(0)) };
     };
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER && wparam.0 == TODAY_TIMER {
+        d.stats.set(crate::today::sample());
+        let _ = d.draw();
+        return LRESULT(0);
+    }
     match msg {
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             close();

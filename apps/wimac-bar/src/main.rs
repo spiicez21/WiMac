@@ -25,6 +25,8 @@ mod bluetooth;
 #[cfg(windows)]
 mod clock;
 #[cfg(windows)]
+mod desktop_menu;
+#[cfg(windows)]
 mod diag;
 #[cfg(windows)]
 mod dock;
@@ -58,6 +60,8 @@ mod settings;
 mod status;
 #[cfg(windows)]
 mod theme;
+#[cfg(windows)]
+mod today;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]
@@ -103,8 +107,33 @@ mod app {
     use crate::panel::{Panel, PanelDeps, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
     use crate::radios::Radios;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
     };
+
+    /// Register a Win+Alt shortcut. If another app already owns it (Xbox Game
+    /// Bar takes Win+Alt+R/T/M; some window managers take Win+Alt+arrows),
+    /// fall back to Ctrl+Win+Alt with the same key, so the action still has
+    /// a shortcut. The outcome goes to `logs\wimac-bar.log`.
+    fn register_shortcut(id: i32, key: u32, what: &str) {
+        // SAFETY: thread-level hotkeys (no window); released when the process exits.
+        let primary = unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
+        if primary.is_ok() {
+            return;
+        }
+        let alternate = what.replacen("Win+Alt+", "Ctrl+Win+Alt+", 1);
+        // SAFETY: as above.
+        match unsafe {
+            RegisterHotKey(
+                None,
+                id,
+                MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT,
+                key,
+            )
+        } {
+            Ok(()) => eprintln!("wimac-bar: {what} is used by another app; using {alternate}"),
+            Err(e) => eprintln!("wimac-bar: shortcut {what} and {alternate} unavailable: {e}"),
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 
     /// Hotkey ids.
@@ -117,6 +146,7 @@ mod app {
     const HOTKEY_SETTINGS: i32 = 33;
     const HOTKEY_DESK_PREV: i32 = 34;
     const HOTKEY_DESK_NEXT: i32 = 35;
+    const HOTKEY_TODAY: i32 = crate::today::HOTKEY_ID;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -199,6 +229,7 @@ mod app {
                 palette,
                 backdrop,
                 config.general.workspaces,
+                config.general.clock_opens,
             )?);
         }
         draw_all(gfx, &bars, sources)?;
@@ -472,7 +503,40 @@ mod app {
                 }
             })
             .map_err(to_error)?;
+        // `wimac.exe --today` (desktop menu) signals this event: open Today.
+        let today_event = wimac_platform::win::NamedEvent::create(&format!(
+            "{}.Bar.today",
+            paths.instance_name()
+        ))
+        .map_err(to_error)?;
+        let today_raw = today_event.raw().0 as isize;
+        std::thread::Builder::new()
+            .name("wimac-bar-today".into())
+            .spawn(move || {
+                loop {
+                    // SAFETY: the event handle stays open for the life of the
+                    // process (`today_event` lives until `run` returns).
+                    unsafe {
+                        let h = windows::Win32::Foundation::HANDLE(today_raw as *mut _);
+                        if windows::Win32::System::Threading::WaitForSingleObject(
+                            h,
+                            windows::Win32::System::Threading::INFINITE,
+                        ) != windows::Win32::Foundation::WAIT_OBJECT_0
+                        {
+                            break;
+                        }
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            main_thread,
+                            windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY,
+                            windows::Win32::Foundation::WPARAM(crate::today::HOTKEY_ID as usize),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            })
+            .map_err(to_error)?;
         let mut config = read_config(args.data_dir.clone());
+        crate::desktop_menu::sync(config.general.desktop_menu);
         // Opt-in: keep the Windows taskbar hidden while the bar runs (ADR-015).
         let taskbar_state = paths
             .config_file()
@@ -584,6 +648,7 @@ mod app {
         let startup_panel = match args.open_panel.as_deref() {
             Some("volume" | "output") => Some(PanelKind::Volume),
             Some("control") => Some(PanelKind::Control),
+            Some("today") => Some(PanelKind::Today),
             Some("wifi" | "bluetooth") => Some(PanelKind::Control),
             _ => None,
         };
@@ -611,20 +676,10 @@ mod app {
             (HOTKEY_CONTROL, 0x43, "Win+Alt+C"),
             (HOTKEY_LAUNCHER, 0x20, "Win+Alt+Space"),
         ] {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         for (id, key, what, _) in WINDOW_KEYS {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         // Focus shortcuts: minimise, restore last minimised, cycle app windows.
         for (id, key, what) in [
@@ -634,13 +689,9 @@ mod app {
             (HOTKEY_SETTINGS, 0xBC, "Win+Alt+,"),
             (HOTKEY_DESK_PREV, 0x21, "Win+Alt+PageUp"),
             (HOTKEY_DESK_NEXT, 0x22, "Win+Alt+PageDown"),
+            (HOTKEY_TODAY, 0x54, "Win+Alt+T"),
         ] {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         let mut keyboard_open = args.focus;
         if std::env::var_os("WIMAC_OPEN_SETTINGS").is_some() {
@@ -778,6 +829,7 @@ mod app {
                     crate::settings::WM_APP_CONFIG => {
                         // Settings changed: reload and rebuild every surface.
                         config = read_config(args.data_dir.clone());
+                        crate::desktop_menu::sync(config.general.desktop_menu);
                         if config.general.hide_taskbar != taskbar.is_some() {
                             // Dropping the hider shows the taskbar again.
                             taskbar = config.general.hide_taskbar.then(|| {
@@ -862,10 +914,10 @@ mod app {
                         continue;
                     }
                     WM_HOTKEY => {
-                        let kind = if msg.wParam.0 as i32 == HOTKEY_VOLUME {
-                            PanelKind::Volume
-                        } else {
-                            PanelKind::Control
+                        let kind = match msg.wParam.0 as i32 {
+                            HOTKEY_VOLUME => PanelKind::Volume,
+                            HOTKEY_TODAY => PanelKind::Today,
+                            _ => PanelKind::Control,
                         };
                         if let Ok(ds) = Win32DisplayProvider.displays() {
                             let d = &ds[0];

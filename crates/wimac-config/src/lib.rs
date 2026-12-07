@@ -57,6 +57,21 @@ pub struct General {
     pub hide_taskbar: bool,
     /// Virtual-desktop indicator in the bar.
     pub workspaces: Workspaces,
+    /// What clicking the clock opens.
+    pub clock_opens: ClockOpens,
+    /// "WiMac widgets" in the desktop right-click menu (opt-in).
+    pub desktop_menu: bool,
+}
+
+/// What clicking the clock in the bar opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockOpens {
+    /// Windows' notification centre (unchanged default).
+    #[default]
+    Notifications,
+    /// WiMac's Today panel: calendar and system figures.
+    Today,
 }
 
 /// When the bar shows the virtual-desktop indicator.

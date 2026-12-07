@@ -57,8 +57,8 @@ const CLASS_NAME: PCWSTR = w!("WiMacSettings");
 
 const WIDTH: f32 = 600.0;
 const HEADER_H: f32 = 52.0;
-const SECTION_H: f32 = 34.0;
-const ROW_H: f32 = 48.0;
+const SECTION_H: f32 = 30.0;
+const ROW_H: f32 = 44.0;
 const PAD: f32 = 20.0;
 const GLYPH_CLOSE: char = '\u{E8BB}';
 
@@ -91,6 +91,12 @@ pub enum Key {
     HideTaskbar,
     /// general.workspaces
     Workspaces,
+    /// general.clock_opens
+    ClockOpens,
+    /// Open the Today panel.
+    OpenToday,
+    /// general.desktop_menu
+    DesktopMenu,
     /// island.enabled
     Island,
     /// island.notifications
@@ -202,19 +208,42 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
-            "Desktops",
-            vec![row(
-                Key::Workspaces,
-                "Show desktops in the bar",
-                Control::Choice(
-                    vec!["Auto", "Always", "Never"],
-                    match c.general.workspaces {
-                        wimac_config::Workspaces::Auto => 0,
-                        wimac_config::Workspaces::Always => 1,
-                        wimac_config::Workspaces::Never => 2,
-                    },
+            "Bar and widgets",
+            vec![
+                row(
+                    Key::Workspaces,
+                    "Show desktops in the bar",
+                    Control::Choice(
+                        vec!["Auto", "Always", "Never"],
+                        match c.general.workspaces {
+                            wimac_config::Workspaces::Auto => 0,
+                            wimac_config::Workspaces::Always => 1,
+                            wimac_config::Workspaces::Never => 2,
+                        },
+                    ),
                 ),
-            )],
+                row(
+                    Key::ClockOpens,
+                    "Clicking the clock opens",
+                    Control::Choice(
+                        vec!["Notifications", "Today"],
+                        match c.general.clock_opens {
+                            wimac_config::ClockOpens::Notifications => 0,
+                            wimac_config::ClockOpens::Today => 1,
+                        },
+                    ),
+                ),
+                row(
+                    Key::OpenToday,
+                    "Widgets: calendar and system (Win+Alt+T)",
+                    Control::Button("Open"),
+                ),
+                row(
+                    Key::DesktopMenu,
+                    "Widgets in the desktop right-click menu",
+                    Control::Toggle(c.general.desktop_menu),
+                ),
+            ],
         ),
         (
             "Island",
@@ -264,6 +293,12 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
             c.dock.auto_hide = [AutoHide::Smart, AutoHide::Always, AutoHide::Never][index.min(2)]
         }
         Key::HideTaskbar => c.general.hide_taskbar = !c.general.hide_taskbar,
+        Key::ClockOpens => {
+            c.general.clock_opens = [
+                wimac_config::ClockOpens::Notifications,
+                wimac_config::ClockOpens::Today,
+            ][index.min(1)]
+        }
         Key::Workspaces => {
             c.general.workspaces = [
                 wimac_config::Workspaces::Auto,
@@ -273,7 +308,8 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
         }
         Key::Island => c.island.enabled = !c.island.enabled,
         Key::Notifications => c.island.notifications = !c.island.notifications,
-        Key::OpenConfig | Key::ExportDiagnostics => return false,
+        Key::DesktopMenu => c.general.desktop_menu = !c.general.desktop_menu,
+        Key::OpenConfig | Key::ExportDiagnostics | Key::OpenToday => return false,
     }
     true
 }
@@ -334,6 +370,19 @@ impl Data {
     /// Change a setting, save config.toml (only that change, on top of the
     /// file as it is now), and ask the main loop to reload.
     fn change(&self, key: Key, index: usize) {
+        if key == Key::OpenToday {
+            // Same path as Win+Alt+T.
+            // SAFETY: plain message to our own UI thread.
+            let _ = unsafe {
+                PostThreadMessageW(
+                    self.owner_thread,
+                    windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY,
+                    WPARAM(crate::today::HOTKEY_ID as usize),
+                    LPARAM(0),
+                )
+            };
+            return;
+        }
         if key == Key::ExportDiagnostics {
             if let Err(e) = crate::diag::export_now(&self.config_file) {
                 crate::notice::report(e);
@@ -882,7 +931,8 @@ mod tests {
         c.general.workspaces = wimac_config::Workspaces::Never;
         let s = sections(&c);
         assert_eq!(s.len(), 5);
-        assert_eq!(s[2].0, "Desktops");
+        assert_eq!(s[2].0, "Bar and widgets");
+        assert_eq!(s[2].1[1].key, Key::ClockOpens);
         assert_eq!(
             s[2].1[0].control,
             Control::Choice(vec!["Auto", "Always", "Never"], 2)

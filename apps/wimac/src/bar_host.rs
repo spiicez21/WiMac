@@ -30,6 +30,8 @@ pub struct BarHost {
     exe: PathBuf,
     data_dir: Option<PathBuf>,
     quit_event: String,
+    /// Where the bar's diagnostics go (see `bar_log`).
+    bar_log: Option<PathBuf>,
     child: Option<Child>,
     policy: RestartPolicy,
     retry_timer: usize,
@@ -50,6 +52,7 @@ impl BarHost {
             exe,
             data_dir,
             quit_event: format!("{}.Bar.quit", paths.instance_name()),
+            bar_log: Some(paths.log_dir().join("wimac-bar.log")),
             child: None,
             policy: RestartPolicy::default(),
             retry_timer: 0,
@@ -58,6 +61,24 @@ impl BarHost {
     }
 
     /// Launch the bar.
+    /// The bar is a GUI program with no console: its diagnostics (shortcut
+    /// conflicts, unavailable devices) go to `logs\wimac-bar.log`, kept
+    /// under 1 MB by rolling the previous file to `wimac-bar.log.old`.
+    fn bar_log(&self) -> Stdio {
+        let Some(path) = &self.bar_log else {
+            return Stdio::null();
+        };
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 1_000_000) {
+            let _ = std::fs::rename(path, path.with_extension("log.old"));
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    }
+
     pub fn start(&mut self) {
         let mut cmd = Command::new(&self.exe);
         if let Some(d) = &self.data_dir {
@@ -65,7 +86,7 @@ impl BarHost {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(self.bar_log())
             .creation_flags(CREATE_NO_WINDOW);
         match cmd.spawn() {
             Ok(child) => {

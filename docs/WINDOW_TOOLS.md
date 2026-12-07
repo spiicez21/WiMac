@@ -28,8 +28,22 @@ If another app already owns a shortcut, WiMac logs that and skips it. For exampl
 
 ## Virtual desktops
 
-When you have more than one Windows virtual desktop, the bar shows one pill per desktop, with the current one highlighted. Click a pill to switch to that desktop, or **+** to create one. **Win+Alt+PageUp / PageDown** go to the previous / next desktop. Settings > Desktops > "Show desktops in the bar" sets when it appears: Auto (more than one desktop), Always or Never.
+When you have more than one Windows virtual desktop, the bar shows one pill per desktop, with the current one highlighted. Click a pill to switch to that desktop, or **+** to create one. **Win+Alt+PageUp / PageDown** go to the previous / next desktop. Settings > Bar > "Show desktops in the bar" sets when it appears: Auto (more than one desktop), Always or Never.
 
 Jumping more than one desktop away is instant. Windows only switches one desktop at a time, so WiMac turns off animation effects for this session only, about half a second, and never saves the change. One-step moves keep the usual slide.
 
 WiMac reads the desktop list from Explorer's per-user registry state (read-only, change-notified) and switches by sending the standard Win+Ctrl+← / → / D shortcuts. It doesn't use Windows' undocumented virtual-desktop interfaces (see docs/M6_PLAN.md). Switching doesn't work while an app running as administrator is in front: Windows blocks simulated keys to elevated apps, and WiMac shows a notice instead.
+
+## Today panel
+
+**Win+Alt+T** opens the Today panel: a month calendar (Monday first, with arrows to change month) and live CPU, memory, battery and uptime figures, plus a button for Windows' notification centre. Settings > Bar > "Clicking the clock opens" can make the bar's clock open it too (the default stays Windows' notification centre). Everything is local, and CPU use is only sampled while the panel is open.
+
+WiMac Settings > Bar and widgets has an **Open** button for the Today panel. The same section has an opt-in **Widgets in the desktop right-click menu** switch, which adds "WiMac widgets" to the desktop's right-click menu (it runs `wimac.exe --today`). On Windows 11 the entry appears under **Show more options**, because only packaged apps can add to the compact menu. Turning the switch off, or uninstalling, removes it.
+
+**Why Win+Alt+T might not work:** another app may already own the shortcut. WiMac then skips it and writes the reason to `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. The Settings button and the right-click entry still work.
+
+## Shortcut conflicts
+
+If another app already uses a Win+Alt shortcut, WiMac uses **Ctrl+Win+Alt** with the same key instead, and records which one it chose in `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. Common owners:
+- **Xbox Game Bar:** Win+Alt+R (record), Win+Alt+T (recording timer), Win+Alt+M (microphone). Change them in Game Bar > Settings > Shortcuts, or use WiMac's Ctrl+Win+Alt versions.
+- **Window managers and launchers** (Raycast, PowerToys and similar) may take Win+Alt+arrows or number keys.
