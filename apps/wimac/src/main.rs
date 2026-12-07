@@ -14,6 +14,11 @@
 //! - `--no-ui`: run headless, without the bar.
 //!
 //! Exit codes: 0 ok, 1 failure, 2 bad arguments, 3 already running, 4 not running.
+//!
+//! A GUI-subsystem program, so starting WiMac from the Start menu or setup
+//! opens no console window (closing one used to quit WiMac). When run from a
+//! terminal it attaches to that terminal, so messages and Ctrl+C still work.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -104,6 +109,12 @@ fn unix_now() -> u64 {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: no preconditions; fails harmlessly when there is no parent console.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {

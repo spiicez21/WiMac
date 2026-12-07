@@ -6,6 +6,9 @@
 //!
 //! Flags: `--data-dir <path>` (reads `config.toml` there; never writes it) and
 //! `--exit-after-secs <n>` for tests and measurement.
+//!
+//! A GUI-subsystem program: it never opens a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod appbar;
