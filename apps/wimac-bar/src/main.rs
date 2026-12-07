@@ -107,8 +107,33 @@ mod app {
     use crate::panel::{Panel, PanelDeps, PanelKind, WM_APP_CLOSE_PANEL, WM_APP_OPEN_PANEL};
     use crate::radios::Radios;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
     };
+
+    /// Register a Win+Alt shortcut. If another app already owns it (Xbox Game
+    /// Bar takes Win+Alt+R/T/M; some window managers take Win+Alt+arrows),
+    /// fall back to Ctrl+Win+Alt with the same key, so the action still has
+    /// a shortcut. The outcome goes to `logs\wimac-bar.log`.
+    fn register_shortcut(id: i32, key: u32, what: &str) {
+        // SAFETY: thread-level hotkeys (no window); released when the process exits.
+        let primary = unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
+        if primary.is_ok() {
+            return;
+        }
+        let alternate = what.replacen("Win+Alt+", "Ctrl+Win+Alt+", 1);
+        // SAFETY: as above.
+        match unsafe {
+            RegisterHotKey(
+                None,
+                id,
+                MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT,
+                key,
+            )
+        } {
+            Ok(()) => eprintln!("wimac-bar: {what} is used by another app; using {alternate}"),
+            Err(e) => eprintln!("wimac-bar: shortcut {what} and {alternate} unavailable: {e}"),
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 
     /// Hotkey ids.
@@ -651,20 +676,10 @@ mod app {
             (HOTKEY_CONTROL, 0x43, "Win+Alt+C"),
             (HOTKEY_LAUNCHER, 0x20, "Win+Alt+Space"),
         ] {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         for (id, key, what, _) in WINDOW_KEYS {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         // Focus shortcuts: minimise, restore last minimised, cycle app windows.
         for (id, key, what) in [
@@ -676,12 +691,7 @@ mod app {
             (HOTKEY_DESK_NEXT, 0x22, "Win+Alt+PageDown"),
             (HOTKEY_TODAY, 0x54, "Win+Alt+T"),
         ] {
-            // SAFETY: thread-level hotkey (no window); released when the process exits.
-            let registered =
-                unsafe { RegisterHotKey(None, id, MOD_WIN | MOD_ALT | MOD_NOREPEAT, key) };
-            if let Err(e) = registered {
-                eprintln!("wimac-bar: shortcut {what} unavailable: {e}");
-            }
+            register_shortcut(id, key, what);
         }
         let mut keyboard_open = args.focus;
         if std::env::var_os("WIMAC_OPEN_SETTINGS").is_some() {

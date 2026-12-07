@@ -41,3 +41,9 @@ WiMac reads the desktop list from Explorer's per-user registry state (read-only,
 WiMac Settings > Bar and widgets has an **Open** button for the Today panel. The same section has an opt-in **Widgets in the desktop right-click menu** switch, which adds "WiMac widgets" to the desktop's right-click menu (it runs `wimac.exe --today`). On Windows 11 the entry appears under **Show more options**, because only packaged apps can add to the compact menu. Turning the switch off, or uninstalling, removes it.
 
 **Why Win+Alt+T might not work:** another app may already own the shortcut. WiMac then skips it and writes the reason to `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. The Settings button and the right-click entry still work.
+
+## Shortcut conflicts
+
+If another app already uses a Win+Alt shortcut, WiMac uses **Ctrl+Win+Alt** with the same key instead, and records which one it chose in `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. Common owners:
+- **Xbox Game Bar:** Win+Alt+R (record), Win+Alt+T (recording timer), Win+Alt+M (microphone). Change them in Game Bar > Settings > Shortcuts, or use WiMac's Ctrl+Win+Alt versions.
+- **Window managers and launchers** (Raycast, PowerToys and similar) may take Win+Alt+arrows or number keys.
