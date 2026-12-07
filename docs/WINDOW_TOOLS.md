@@ -33,3 +33,7 @@ When you have more than one Windows virtual desktop, the bar shows one pill per 
 Jumping more than one desktop away is instant. Windows only switches one desktop at a time, so WiMac turns off animation effects for this session only, about half a second, and never saves the change. One-step moves keep the usual slide.
 
 WiMac reads the desktop list from Explorer's per-user registry state (read-only, change-notified) and switches by sending the standard Win+Ctrl+← / → / D shortcuts. It doesn't use Windows' undocumented virtual-desktop interfaces (see docs/M6_PLAN.md). Switching doesn't work while an app running as administrator is in front: Windows blocks simulated keys to elevated apps, and WiMac shows a notice instead.
+
+## Today panel
+
+**Win+Alt+T** opens the Today panel: a month calendar (Monday first, with arrows to change month) and live CPU, memory, battery and uptime figures, plus a button for Windows' notification centre. Settings > Clock > "Clicking the clock opens" can make the bar's clock open it too (the default stays Windows' notification centre). Everything is local, and CPU use is only sampled while the panel is open.

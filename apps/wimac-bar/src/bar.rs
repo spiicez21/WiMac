@@ -78,6 +78,9 @@ struct WindowData {
     granted: std::cell::Cell<Option<wimac_platform::Rect>>,
     /// Click zones in client pixels, `[left, right)`; updated on each draw.
     zones: std::cell::RefCell<Vec<(Zone, i32, i32)>>,
+    /// Clicking the clock opens the Today panel instead of Windows'
+    /// notification centre.
+    clock_today: bool,
 }
 
 /// Register the bar window class once per process.
@@ -124,6 +127,7 @@ impl Bar {
         palette: Palette,
         backdrop: Option<&crate::backdrop::Backdrop>,
         workspaces: wimac_config::Workspaces,
+        clock_opens: wimac_config::ClockOpens,
     ) -> Result<Self> {
         let width_px = display.bounds.width().max(1);
         let height_px = display.to_physical(BAR_HEIGHT_DIP).max(1) as u32;
@@ -156,6 +160,7 @@ impl Bar {
             height_px: height_px as i32,
             granted: std::cell::Cell::new(None),
             zones: std::cell::RefCell::new(Vec::new()),
+            clock_today: clock_opens == wimac_config::ClockOpens::Today,
         }));
         // SAFETY: `data` stays valid until `Drop` clears GWLP_USERDATA and frees it.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize) };
@@ -503,6 +508,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match hit {
                 Some((Zone::Volume, l, r)) => open(PanelKind::Volume, l, r),
                 Some((Zone::Network | Zone::Battery, l, r)) => open(PanelKind::Control, l, r),
+                Some((Zone::Clock, l, r)) if d.clock_today => open(PanelKind::Today, l, r),
                 Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
                 Some((zone @ (Zone::Desktop(_) | Zone::NewDesktop), ..)) => {
                     let to = match zone {

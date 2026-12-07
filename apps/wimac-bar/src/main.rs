@@ -59,6 +59,8 @@ mod status;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
+mod today;
+#[cfg(windows)]
 mod uia;
 #[cfg(windows)]
 mod wifi;
@@ -117,6 +119,7 @@ mod app {
     const HOTKEY_SETTINGS: i32 = 33;
     const HOTKEY_DESK_PREV: i32 = 34;
     const HOTKEY_DESK_NEXT: i32 = 35;
+    const HOTKEY_TODAY: i32 = 36;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -199,6 +202,7 @@ mod app {
                 palette,
                 backdrop,
                 config.general.workspaces,
+                config.general.clock_opens,
             )?);
         }
         draw_all(gfx, &bars, sources)?;
@@ -584,6 +588,7 @@ mod app {
         let startup_panel = match args.open_panel.as_deref() {
             Some("volume" | "output") => Some(PanelKind::Volume),
             Some("control") => Some(PanelKind::Control),
+            Some("today") => Some(PanelKind::Today),
             Some("wifi" | "bluetooth") => Some(PanelKind::Control),
             _ => None,
         };
@@ -634,6 +639,7 @@ mod app {
             (HOTKEY_SETTINGS, 0xBC, "Win+Alt+,"),
             (HOTKEY_DESK_PREV, 0x21, "Win+Alt+PageUp"),
             (HOTKEY_DESK_NEXT, 0x22, "Win+Alt+PageDown"),
+            (HOTKEY_TODAY, 0x54, "Win+Alt+T"),
         ] {
             // SAFETY: thread-level hotkey (no window); released when the process exits.
             let registered =
@@ -862,10 +868,10 @@ mod app {
                         continue;
                     }
                     WM_HOTKEY => {
-                        let kind = if msg.wParam.0 as i32 == HOTKEY_VOLUME {
-                            PanelKind::Volume
-                        } else {
-                            PanelKind::Control
+                        let kind = match msg.wParam.0 as i32 {
+                            HOTKEY_VOLUME => PanelKind::Volume,
+                            HOTKEY_TODAY => PanelKind::Today,
+                            _ => PanelKind::Control,
                         };
                         if let Ok(ds) = Win32DisplayProvider.displays() {
                             let d = &ds[0];

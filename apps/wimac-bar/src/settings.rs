@@ -91,6 +91,8 @@ pub enum Key {
     HideTaskbar,
     /// general.workspaces
     Workspaces,
+    /// general.clock_opens
+    ClockOpens,
     /// island.enabled
     Island,
     /// island.notifications
@@ -217,6 +219,20 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             )],
         ),
         (
+            "Clock",
+            vec![row(
+                Key::ClockOpens,
+                "Clicking the clock opens",
+                Control::Choice(
+                    vec!["Notifications", "Today"],
+                    match c.general.clock_opens {
+                        wimac_config::ClockOpens::Notifications => 0,
+                        wimac_config::ClockOpens::Today => 1,
+                    },
+                ),
+            )],
+        ),
+        (
             "Island",
             vec![
                 row(
@@ -264,6 +280,12 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
             c.dock.auto_hide = [AutoHide::Smart, AutoHide::Always, AutoHide::Never][index.min(2)]
         }
         Key::HideTaskbar => c.general.hide_taskbar = !c.general.hide_taskbar,
+        Key::ClockOpens => {
+            c.general.clock_opens = [
+                wimac_config::ClockOpens::Notifications,
+                wimac_config::ClockOpens::Today,
+            ][index.min(1)]
+        }
         Key::Workspaces => {
             c.general.workspaces = [
                 wimac_config::Workspaces::Auto,
@@ -881,7 +903,8 @@ mod tests {
         c.dock.auto_hide = AutoHide::Never;
         c.general.workspaces = wimac_config::Workspaces::Never;
         let s = sections(&c);
-        assert_eq!(s.len(), 5);
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[3].0, "Clock");
         assert_eq!(s[2].0, "Desktops");
         assert_eq!(
             s[2].1[0].control,
