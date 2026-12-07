@@ -879,8 +879,14 @@ mod tests {
         let mut c = Config::default();
         c.appearance.theme = Theme::Dark;
         c.dock.auto_hide = AutoHide::Never;
+        c.general.workspaces = wimac_config::Workspaces::Never;
         let s = sections(&c);
-        assert_eq!(s.len(), 4);
+        assert_eq!(s.len(), 5);
+        assert_eq!(s[2].0, "Desktops");
+        assert_eq!(
+            s[2].1[0].control,
+            Control::Choice(vec!["Auto", "Always", "Never"], 2)
+        );
         assert_eq!(
             s[0].1[0].control,
             Control::Choice(vec!["System", "Light", "Dark"], 2)
