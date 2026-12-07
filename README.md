@@ -61,6 +61,12 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1   # dist\WiMac-<ver
 
 The architecture and engineering rules are in [docs/](docs/). Start with `ARCHITECTURE.md` and `ENGINEERING_RULES.md`.
 
+## AI usage disclosure
+
+WiMac's code, tests and documentation were written with AI assistance: [Claude Code](https://claude.com/claude-code) (Anthropic). The maintainer directed the work, reviewed changes and tested on real hardware. AI-written code goes through the same checks as any other code: formatting, clippy with warnings as errors, tests, and CI on every pull request.
+
+**Not AI-generated:** the WiMac logo, wordmark and README banner (`docs/assets/`) were made by the maintainer.
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Use of the beta is also covered by the [terms of use](legal/TERMS.md).
