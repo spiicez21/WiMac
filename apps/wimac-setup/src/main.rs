@@ -123,7 +123,6 @@ mod app {
             plan::install(&mut crate::win::Win, &make(c.start_at_login))
         });
         let mode = Mode::Install {
-            source: options(false).source,
             dir: dir.to_path_buf(),
             upgrade,
         };

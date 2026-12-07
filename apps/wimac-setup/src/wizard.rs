@@ -72,9 +72,6 @@ const FOOTER_H: f32 = 72.0;
 const SPLASH_MS: f32 = 1700.0;
 const FADE_MS: f32 = 200.0;
 
-/// Project links shown in the window (opened in the browser).
-pub const REPO: &str = "https://github.com/spiicez21/WiMac";
-
 const TERMS: &str = include_str!("../../../legal/TERMS.md");
 const PRIVACY_URL: &str = "https://github.com/spiicez21/WiMac/blob/main/legal/PRIVACY.md";
 const TERMS_URL: &str = "https://github.com/spiicez21/WiMac/blob/main/legal/TERMS.md";
@@ -98,10 +95,8 @@ pub fn plain_text(md: &str) -> String {
 /// What the window is for.
 #[derive(Debug, Clone)]
 pub enum Mode {
-    /// Install or update into `dir` from `source`.
+    /// Install or update into `dir`.
     Install {
-        /// Folder holding the package files.
-        source: PathBuf,
         /// Install folder.
         dir: PathBuf,
         /// WiMac is already installed there.
@@ -1728,12 +1723,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Page::Confirm => s.act(Action::RemoveData),
                     _ => {}
                 },
-                v if v == VK_DOWN.0 || v == VK_UP.0 => {
-                    if s.page == Page::Terms {
-                        let d = if v == VK_DOWN.0 { 40.0 } else { -40.0 };
-                        s.scroll = (s.scroll + d).clamp(0.0, s.scroll_max);
-                        s.redraw();
-                    }
+                v if (v == VK_DOWN.0 || v == VK_UP.0) && s.page == Page::Terms => {
+                    let d = if v == VK_DOWN.0 { 40.0 } else { -40.0 };
+                    s.scroll = (s.scroll + d).clamp(0.0, s.scroll_max);
+                    s.redraw();
                 }
                 _ => {}
             });
