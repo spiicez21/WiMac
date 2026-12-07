@@ -55,9 +55,29 @@ if ([Native]::EnumDisplaySettings($null, -1, [ref]$dm)) {
     Write-Host "display change result: $r"
 }
 
-# Wallpaper (SPI_SETDESKWALLPAPER = 20, update + broadcast = 3).
+# Windows Server has its own cmdlet for this (best effort).
+try { Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop } catch { Write-Host "Set-DisplayResolution: $_" }
+
+# Wallpaper (SPI_SETDESKWALLPAPER = 20, update + broadcast = 3); Server may
+# ignore it, so a borderless full-screen backdrop window shows it as well.
 $wall = (Resolve-Path (Join-Path $root 'scripts/shots/wallpaper.jpg')).Path
 [Native]::SystemParametersInfo(20, 0, $wall, 3) | Out-Null
+(New-Object -ComObject Shell.Application).MinimizeAll()
+Start-Sleep -Seconds 1
+$backdrop = New-Object System.Windows.Forms.Form
+$backdrop.FormBorderStyle = 'None'
+$backdrop.StartPosition = 'Manual'
+$backdrop.Bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$backdrop.BackgroundImage = [System.Drawing.Image]::FromFile($wall)
+$backdrop.BackgroundImageLayout = 'Zoom'
+$backdrop.BackColor = [System.Drawing.Color]::FromArgb(10, 18, 34)
+$backdrop.ShowInTaskbar = $false
+$backdrop.Show()
+function Wait([double]$s) {
+    $until = (Get-Date).AddSeconds($s)
+    while ((Get-Date) -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+}
+Wait 1
 
 function Capture([string]$name) {
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -90,6 +110,8 @@ foreach ($s in $scenes) {
     # Pin a few standard apps so the dock has content on a bare machine.
     Set-Content (Join-Path $data 'config.toml') @"
 version = 1
+[general]
+hide_taskbar = true
 [dock]
 customized = true
 pinned = ['C:\Windows\explorer.exe', 'C:\Windows\System32\notepad.exe', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Windows\System32\cmd.exe', 'C:\Windows\System32\mspaint.exe']
@@ -97,16 +119,16 @@ pinned = ['C:\Windows\explorer.exe', 'C:\Windows\System32\notepad.exe', 'C:\Prog
     foreach ($k in $s.e.Keys) { Set-Item "Env:$k" $s.e[$k] }
     $args = @('--data-dir', "`"$data`"", '--exit-after-secs', '60') + $s.a
     $p = Start-Process -FilePath $bar -ArgumentList $args -PassThru
-    Start-Sleep -Seconds $Settle
+    Wait $Settle
     Capture $s.n
     Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     foreach ($k in $s.e.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
-    Start-Sleep -Seconds 1
+    Wait 1
 }
 
 # The setup window (no install happens unless its buttons are clicked).
 $setupDir = Join-Path ([IO.Path]::GetTempPath()) 'wimac-shot-setup'
 $p = Start-Process -FilePath (Join-Path $Bin 'wimac-setup.exe') -ArgumentList @('--dir', "`"$setupDir`"") -PassThru
-Start-Sleep -Seconds 4
+Wait 4
 Capture 'setup'
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
