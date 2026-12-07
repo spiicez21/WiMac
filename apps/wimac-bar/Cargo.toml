@@ -11,6 +11,7 @@ publish.workspace = true
 wimac-platform = { path = "../../crates/wimac-platform" }
 wimac-config = { path = "../../crates/wimac-config" }
 wimac-core = { path = "../../crates/wimac-core" }
+wimac-ipc = { path = "../../crates/wimac-ipc" }
 windows-core = "0.62"
 windows-numerics = "0.3"
 windows-future = "0.3"

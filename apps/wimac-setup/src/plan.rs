@@ -10,7 +10,13 @@
 use std::path::{Path, PathBuf};
 
 /// Program files that make up an install, copied from next to the setup.
-pub const FILES: [&str; 3] = ["wimac.exe", "wimac-bar.exe", "wimac-setup.exe"];
+pub const FILES: [&str; 4] = [
+    "wimac.exe",
+    "wimac-bar.exe",
+    "wimac-setup.exe",
+    // Sample module, off until listed in config.toml (docs/MODULES.md).
+    "wimac-pomodoro.exe",
+];
 /// HKCU subkey of the Installed-apps entry.
 pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WiMac";
 /// HKCU subkey holding start-at-login values.

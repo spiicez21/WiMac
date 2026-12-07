@@ -173,7 +173,7 @@ If WiMac can't run at all, the auto-hide setting is the only lasting change. Und
 
 ## ADR-016: Module contract (out-of-process plugins)
 
-**Date:** 2026-12-07. **Status:** proposed (design only, nothing implemented yet).
+**Date:** 2026-12-07. **Status:** accepted, implemented (see the amendment below).
 
 **Context.** M6 calls for a plugin/module contract, so widgets and third-party additions can extend WiMac. The product rules require optional modules to fail independently, the core to stay responsive when a module crashes, IPC restricted to the current user, and validated input.
 
@@ -205,3 +205,5 @@ If WiMac can't run at all, the auto-hide setting is the only lasting change. Und
 - Richer widgets would need a later version of the contract.
 
 **Not decided yet:** how modules are discovered or distributed (signing, an install folder), so nothing auto-loads.
+
+**ADR-016 amendment (2026-12-07, implemented).** The **bar** hosts modules, not the core: the bar draws their items and receives the clicks, so routing through the core would add an IPC hop and a process for no isolation gain. The core still supervises the bar, and the bar supervises its modules with the same backoff idea (1 s, 5 s, 30 s, then off with a notice). Implemented in `crates/wimac-ipc` (protocol and secure pipe), `crates/wimac-module` (SDK), `apps/wimac-bar/src/module_host.rs` and the sample `modules/wimac-pomodoro`. Status: **accepted**. Capability grants live in `config.toml` for now; a Settings page for them comes later.
