@@ -49,10 +49,7 @@ pub struct Desktops {
 /// Pure: split `VirtualDesktopIDs` into 16-byte desktop IDs (a trailing
 /// partial ID is ignored).
 pub fn parse_ids(bytes: &[u8]) -> Vec<[u8; 16]> {
-    bytes
-        .chunks_exact(16)
-        .filter_map(|c| c.try_into().ok())
-        .collect()
+    bytes.as_chunks::<16>().0.to_vec()
 }
 
 /// Pure: index of `current` in `ids` (0 if it isn't listed).
