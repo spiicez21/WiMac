@@ -243,7 +243,55 @@ pub fn go(to: usize) -> Result<(), String> {
     };
     let to = to.min(d.names.len().saturating_sub(1));
     let (right, n) = switch_plan(d.current, to);
+    if n > 1 {
+        // Each press would play its own slide; jump without them.
+        return without_animation(|| chord(if right { VK_RIGHT } else { VK_LEFT }, n));
+    }
     chord(if right { VK_RIGHT } else { VK_LEFT }, n)
+}
+
+/// Run `f` with Windows' client-area animations turned off for this session
+/// only (not written to the user profile), then turn them back on once the
+/// desktop switches have been processed. Does nothing extra when animations
+/// are already off.
+fn without_animation(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION, SPIF_SENDCHANGE,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut on = windows_core::BOOL(0);
+    // SAFETY: valid out-pointer for a BOOL query.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() || !on.as_bool() {
+        return f();
+    }
+    let set = |value: bool| {
+        // SAFETY: for this setting, pvParam carries the BOOL value itself.
+        // No SPIF_UPDATEINIFILE: the change is never saved to the profile.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETCLIENTAREAANIMATION,
+                0,
+                Some(value as usize as *mut _),
+                SPIF_SENDCHANGE,
+            )
+        };
+    };
+    set(false);
+    let result = f();
+    // Switches are processed asynchronously by Explorer: restore a moment later.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        set(true);
+    });
+    result
 }
 
 /// Step to the previous (-1) or next (+1) desktop, if there is one.
