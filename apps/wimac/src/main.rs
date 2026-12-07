@@ -197,6 +197,18 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
             } else {
                 bar_host::BarHost::new(&paths, args.data_dir.clone())
             };
+            // A taskbar hidden by an earlier run that ended abnormally comes
+            // back before anything else starts (ADR-015).
+            let taskbar_state = paths
+                .config_file()
+                .parent()
+                .map(wimac_platform::win::taskbar::state_file);
+            let restore_taskbar = || {
+                if let Some(s) = &taskbar_state {
+                    wimac_platform::win::taskbar::restore(s);
+                }
+            };
+            restore_taskbar();
             if let Some(b) = bar.as_mut() {
                 b.start();
             }
@@ -204,6 +216,9 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
                 match event_loop.wait(bar.as_ref().and_then(|b| b.handle())) {
                     win::LoopEvent::Stop(r) => break r,
                     win::LoopEvent::ChildExited => {
+                        // The bar is gone (quit or crash): never leave the
+                        // desktop without a taskbar. A restarted bar hides it again.
+                        restore_taskbar();
                         if let Some(b) = bar.as_mut() {
                             b.on_exit(&event_loop);
                         }
@@ -219,6 +234,7 @@ fn platform_main(args: Args, paths: Paths) -> ExitCode {
             if let Some(b) = bar.as_mut() {
                 b.stop(&event_loop);
             }
+            restore_taskbar();
             reason
         }
         Err(e) => {

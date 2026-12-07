@@ -148,3 +148,25 @@ Keep a short record of important decisions. Add a new dated section rather than 
 **Date:** 2026-12-07. **Status:** accepted.
 
 The owner supplied the WiMac wordmark: a pixel "Wi" and a bold "Mać" (`docs/assets/brand/`). The first version placed a leaf over the "ć" that read as Apple's logo. That conflicted with the rule against Apple branding and carried trademark risk for a public release. The owner replaced the leaf with an original flourish before launch. The README, setup and terms keep a "not affiliated with Apple or Microsoft" statement. Any future mark must not resemble Apple or Microsoft logos.
+
+## ADR-015: Opt-in hiding of the Windows taskbar
+
+**Date:** 2026-12-07. **Status:** accepted.
+
+**Context.** Users want the dock to be the only bottom bar. The product guardrails require the taskbar to stay available by default, and require any shell change to be opt-in, reversible, documented and recoverable.
+
+**Decision.** Settings > Dock > "Hide the Windows taskbar" (`general.hide_taskbar`) is off by default. When it's on, the bar (`wimac_platform::win::taskbar::TaskbarHider`) does three things:
+1. Saves the taskbar's current auto-hide state to `%LOCALAPPDATA%\WiMac\taskbar-state`.
+2. Turns auto-hide on, which releases the screen space.
+3. Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`, and hides them again from an out-of-context show-event hook (no polling, no injection).
+
+Explorer itself is not stopped or replaced. The Win key, Start menu, Alt+Tab and notifications keep working.
+
+**Recovery.** `taskbar::restore` shows the taskbar and puts the saved auto-hide state back. It's idempotent and runs:
+- when the option is turned off;
+- when the bar exits;
+- when the core starts (this covers safe mode and recovery after a crash);
+- whenever the bar process exits or crashes;
+- when WiMac quits.
+
+If WiMac can't run at all, the auto-hide setting is the only lasting change. Undo it in Windows Settings > Personalization > Taskbar > Taskbar behaviors.

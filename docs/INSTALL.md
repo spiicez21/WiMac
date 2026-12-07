@@ -49,3 +49,11 @@ If WiMac misbehaves after installing:
 ## Testing
 
 `apps/wimac-setup/src/plan.rs` tests the install and uninstall steps against a fake system: order, the start-at-login choice, data removal only when asked, continuing past a locked folder, and refusing an incomplete package. The real registry and shortcut code (`win.rs`) is checked by a manual install/uninstall run.
+
+## Hiding the Windows taskbar (optional)
+
+WiMac Settings > Dock > **Hide the Windows taskbar** is off by default. When it's on, the taskbar is hidden on all displays and its space goes to your apps. The Win key and the Start menu still work. The taskbar comes back whenever WiMac quits, crashes or starts in safe mode.
+
+If it ever stays hidden:
+1. Start and quit WiMac once (`wimac.exe`, then `wimac.exe --quit`). This restores it.
+2. Otherwise, turn off "Automatically hide the taskbar" in Windows Settings > Personalization > Taskbar > Taskbar behaviors, then restart Explorer from Task Manager.
