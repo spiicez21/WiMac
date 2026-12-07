@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/banner.png" alt="WiMac: a macOS-inspired desktop layer for Windows 11" width="100%"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="WiMac: a Mac OS layer for Windows desktop. Beta version, made in Rust" width="100%"></p>
 
 # WiMac
 
