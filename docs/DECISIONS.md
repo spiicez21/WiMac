@@ -170,3 +170,38 @@ Explorer itself is not stopped or replaced. The Win key, Start menu, Alt+Tab and
 - when WiMac quits.
 
 If WiMac can't run at all, the auto-hide setting is the only lasting change. Undo it in Windows Settings > Personalization > Taskbar > Taskbar behaviors.
+
+## ADR-016: Module contract (out-of-process plugins)
+
+**Date:** 2026-12-07. **Status:** proposed (design only, nothing implemented yet).
+
+**Context.** M6 calls for a plugin/module contract, so widgets and third-party additions can extend WiMac. The product rules require optional modules to fail independently, the core to stay responsive when a module crashes, IPC restricted to the current user, and validated input.
+
+**Decision.**
+1. **Out of process only.** A module is its own executable, started and supervised by the core like `wimac-bar` (the existing `RestartPolicy`, with backoff). In-process DLL plugins are rejected: a crash or hang in third-party code would take down the bar, and loading foreign DLLs into a shell-adjacent process is a security risk.
+2. **Transport.** One named pipe per module, `\.\pipe\WiMac.<instance>.module.<id>`, created by the core:
+   - The security descriptor grants the current user only. `PIPE_REJECT_REMOTE_CLIENTS` is set.
+   - The core checks the client's process ID against the child it started.
+3. **Framing.** A 4-byte little-endian length followed by UTF-8 JSON. Frames are limited to 64 KiB, and each module to 100 messages per second; frames over the limit are dropped and logged.
+4. **Messages** (versioned, each with `id` and `type`; unknown fields are ignored, and unknown types get an `error` reply):
+   - Module to core:
+     - `hello {contract: 1, name, version, capabilities[]}`
+     - `item.set {slot: "bar"|"panel", key, text, icon?, tooltip?}`
+     - `item.remove {key}`
+     - `notice {text}`
+   - Core to module:
+     - `welcome {contract, granted[]}`
+     - `click {key}`
+     - `theme {dark, accent}`
+     - `shutdown {}`
+   - Either side: `error {for_id, message}`.
+5. **Capabilities.** A module only gets what it declares and the user approves in Settings, for example `bar.item`, `panel.widget` or `notice`. A `network` capability is shown to the user, since WiMac itself makes no network connections (PRIVACY.md).
+6. **Configuration.** Modules are listed as `[[module]] id, path, enabled` in `config.toml`. All are disabled by default. Safe mode starts none of them.
+7. **Lifecycle.** A module gets `shutdown` and 3 s to exit before it's terminated. After repeated crashes it's disabled until the next start, with a notice.
+8. **Crate.** A new `crates/wimac-ipc` holds the frame codec, message types and validation as pure, fuzz-tested code, shared by the core and a small `wimac-module` SDK crate for module authors.
+
+**Consequences.**
+- Rendering stays in WiMac: modules supply text and icons, not pixels. That keeps the look consistent and avoids GPU surfaces per module.
+- Richer widgets would need a later version of the contract.
+
+**Not decided yet:** how modules are discovered or distributed (signing, an install folder), so nothing auto-loads.
