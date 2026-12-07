@@ -1266,7 +1266,7 @@ impl State {
                                 )?;
                                 let kw = text_width(k, 12.5, DWRITE_FONT_WEIGHT_NORMAL);
                                 text(
-                                    &k,
+                                    k,
                                     12.5,
                                     DWRITE_FONT_WEIGHT_NORMAL,
                                     false,
