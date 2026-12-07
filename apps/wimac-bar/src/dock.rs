@@ -211,6 +211,13 @@ pub fn should_hide(mode: AutoHide, overlapped: bool, pointer_inside: bool) -> bo
         }
 }
 
+/// Pure: is the pointer over the dock or the strip between it and the
+/// screen edge? Leaving the dock downward must not hide it: the pointer
+/// would land on the reveal strip and bring it straight back (flicker).
+pub fn in_dock_zone(pt: (i32, i32), left: i32, right: i32, top: i32, screen_bottom: i32) -> bool {
+    pt.0 >= left && pt.0 < right && pt.1 >= top && pt.1 <= screen_bottom
+}
+
 /// Pure: window top (px) for hide progress `t` (0 = shown, 1 = hidden).
 pub fn slide_y(shown_y: i32, hidden_y: i32, t: f32) -> i32 {
     shown_y + ((hidden_y - shown_y) as f32 * t.clamp(0.0, 1.0)).round() as i32
@@ -886,6 +893,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 d.animate();
             }
             if !d.tracking.replace(true) {
+                // Back over the dock: drop any pending "has it left?" check.
+                // SAFETY: our own window's timer.
+                let _ = unsafe { KillTimer(Some(hwnd), HIDE_DELAY_TIMER) };
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -905,10 +915,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSELEAVE => {
             d.tracking.set(false);
-            d.inside.set(false);
             if d.hover.take().is_some() {
                 d.animate();
             }
+            // `inside` stays set until the delayed check below confirms the
+            // pointer really left the dock area.
             // Hide again after a short pause, not instantly.
             // SAFETY: a one-shot timer on our own window.
             unsafe { SetTimer(Some(hwnd), HIDE_DELAY_TIMER, HIDE_DELAY_MS, None) };
@@ -933,8 +944,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == HIDE_DELAY_TIMER => {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            // SAFETY: valid out-pointers; our own window.
+            let lingering = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                    && GetWindowRect(hwnd, &mut wr).is_ok()
+            } && in_dock_zone(
+                (pt.x, pt.y),
+                wr.left,
+                wr.right,
+                d.shown_y,
+                d.hidden_y + REVEAL_PX,
+            );
+            if lingering {
+                // Still between the dock and the edge: check again shortly
+                // (the timer keeps running only while the pointer stays here).
+                return LRESULT(0);
+            }
             // SAFETY: our own window's timer.
             let _ = unsafe { KillTimer(Some(hwnd), HIDE_DELAY_TIMER) };
+            d.inside.set(false);
             d.animate();
             LRESULT(0)
         }
@@ -1010,6 +1040,24 @@ mod tests {
         assert_eq!(bounce_height(0.0), 0.0);
         assert_eq!(bounce_height(BOUNCE_MS), 0.0);
         assert!(bounce_height(BOUNCE_MS / 4.0) > 0.0);
+    }
+
+    #[test]
+    fn pointer_below_the_dock_keeps_it_open() {
+        // Dock spans x 100..400, shown from y 950; screen bottom at 1080.
+        assert!(
+            in_dock_zone((200, 1079), 100, 400, 950, 1080),
+            "the gap under the dock"
+        );
+        assert!(in_dock_zone((200, 960), 100, 400, 950, 1080), "on the dock");
+        assert!(
+            !in_dock_zone((50, 1079), 100, 400, 950, 1080),
+            "beside the dock"
+        );
+        assert!(
+            !in_dock_zone((200, 900), 100, 400, 950, 1080),
+            "above the dock"
+        );
     }
 
     #[test]

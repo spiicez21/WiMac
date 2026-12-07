@@ -17,6 +17,8 @@ pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Unin
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Value name in [`RUN_KEY`].
 pub const RUN_VALUE: &str = "WiMac";
+/// HKCU subkey of the optional desktop right-click entry (written by the bar).
+pub const DESKTOP_MENU_KEY: &str = r"Software\Classes\DesktopBackground\Shell\WiMacWidgets";
 /// Start-menu shortcut file name.
 pub const SHORTCUT: &str = "WiMac.lnk";
 
@@ -129,6 +131,7 @@ pub fn uninstall(sys: &mut impl System, dir: &Path, data: Option<&Path>) -> Resu
     sys.stop_wimac(dir);
     let results = [
         sys.delete_value(RUN_KEY, RUN_VALUE),
+        sys.delete_key(DESKTOP_MENU_KEY),
         sys.delete_shortcut(SHORTCUT),
         sys.remove_dir(dir),
         data.map_or(Ok(()), |d| sys.remove_dir(d)),
@@ -273,6 +276,7 @@ mod tests {
             [
                 "stop".to_string(),
                 format!("del {RUN_KEY}\\{RUN_VALUE}"),
+                format!("delkey {DESKTOP_MENU_KEY}"),
                 "lnk- WiMac.lnk".into(),
                 format!("rmdir {}", dir.display()),
                 format!("delkey {UNINSTALL_KEY}"),

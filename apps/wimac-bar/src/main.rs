@@ -25,6 +25,8 @@ mod bluetooth;
 #[cfg(windows)]
 mod clock;
 #[cfg(windows)]
+mod desktop_menu;
+#[cfg(windows)]
 mod diag;
 #[cfg(windows)]
 mod dock;
@@ -119,7 +121,7 @@ mod app {
     const HOTKEY_SETTINGS: i32 = 33;
     const HOTKEY_DESK_PREV: i32 = 34;
     const HOTKEY_DESK_NEXT: i32 = 35;
-    const HOTKEY_TODAY: i32 = 36;
+    const HOTKEY_TODAY: i32 = crate::today::HOTKEY_ID;
     /// Window-tool shortcuts (Win+Alt+key): id, virtual key, label, action.
     const WINDOW_KEYS: [(i32, u32, &str, Option<wimac_core::tiling::Tile>); 9] = {
         use wimac_core::tiling::Tile;
@@ -476,7 +478,40 @@ mod app {
                 }
             })
             .map_err(to_error)?;
+        // `wimac.exe --today` (desktop menu) signals this event: open Today.
+        let today_event = wimac_platform::win::NamedEvent::create(&format!(
+            "{}.Bar.today",
+            paths.instance_name()
+        ))
+        .map_err(to_error)?;
+        let today_raw = today_event.raw().0 as isize;
+        std::thread::Builder::new()
+            .name("wimac-bar-today".into())
+            .spawn(move || {
+                loop {
+                    // SAFETY: the event handle stays open for the life of the
+                    // process (`today_event` lives until `run` returns).
+                    unsafe {
+                        let h = windows::Win32::Foundation::HANDLE(today_raw as *mut _);
+                        if windows::Win32::System::Threading::WaitForSingleObject(
+                            h,
+                            windows::Win32::System::Threading::INFINITE,
+                        ) != windows::Win32::Foundation::WAIT_OBJECT_0
+                        {
+                            break;
+                        }
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            main_thread,
+                            windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY,
+                            windows::Win32::Foundation::WPARAM(crate::today::HOTKEY_ID as usize),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            })
+            .map_err(to_error)?;
         let mut config = read_config(args.data_dir.clone());
+        crate::desktop_menu::sync(config.general.desktop_menu);
         // Opt-in: keep the Windows taskbar hidden while the bar runs (ADR-015).
         let taskbar_state = paths
             .config_file()
@@ -784,6 +819,7 @@ mod app {
                     crate::settings::WM_APP_CONFIG => {
                         // Settings changed: reload and rebuild every surface.
                         config = read_config(args.data_dir.clone());
+                        crate::desktop_menu::sync(config.general.desktop_menu);
                         if config.general.hide_taskbar != taskbar.is_some() {
                             // Dropping the hider shows the taskbar again.
                             taskbar = config.general.hide_taskbar.then(|| {

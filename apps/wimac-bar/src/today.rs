@@ -14,6 +14,10 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 
+/// Hotkey id for Win+Alt+T; also posted as a thread `WM_HOTKEY` by Settings
+/// and by `wimac.exe --today` (via the bar's "today" event).
+pub const HOTKEY_ID: i32 = 36;
+
 /// Month names for the calendar header.
 pub const MONTHS: [&str; 12] = [
     "January",

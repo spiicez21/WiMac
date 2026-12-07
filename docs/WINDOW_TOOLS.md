@@ -37,3 +37,7 @@ WiMac reads the desktop list from Explorer's per-user registry state (read-only,
 ## Today panel
 
 **Win+Alt+T** opens the Today panel: a month calendar (Monday first, with arrows to change month) and live CPU, memory, battery and uptime figures, plus a button for Windows' notification centre. Settings > Bar > "Clicking the clock opens" can make the bar's clock open it too (the default stays Windows' notification centre). Everything is local, and CPU use is only sampled while the panel is open.
+
+WiMac Settings > Bar and widgets has an **Open** button for the Today panel. The same section has an opt-in **Widgets in the desktop right-click menu** switch, which adds "WiMac widgets" to the desktop's right-click menu (it runs `wimac.exe --today`). On Windows 11 the entry appears under **Show more options**, because only packaged apps can add to the compact menu. Turning the switch off, or uninstalling, removes it.
+
+**Why Win+Alt+T might not work:** another app may already own the shortcut. WiMac then skips it and writes the reason to `%LOCALAPPDATA%\WiMac\logs\wimac-bar.log`. The Settings button and the right-click entry still work.

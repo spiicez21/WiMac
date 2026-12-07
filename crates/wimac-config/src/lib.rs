@@ -59,6 +59,8 @@ pub struct General {
     pub workspaces: Workspaces,
     /// What clicking the clock opens.
     pub clock_opens: ClockOpens,
+    /// "WiMac widgets" in the desktop right-click menu (opt-in).
+    pub desktop_menu: bool,
 }
 
 /// What clicking the clock in the bar opens.
