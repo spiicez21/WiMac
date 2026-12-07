@@ -204,33 +204,32 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
-            "Desktops",
-            vec![row(
-                Key::Workspaces,
-                "Show desktops in the bar",
-                Control::Choice(
-                    vec!["Auto", "Always", "Never"],
-                    match c.general.workspaces {
-                        wimac_config::Workspaces::Auto => 0,
-                        wimac_config::Workspaces::Always => 1,
-                        wimac_config::Workspaces::Never => 2,
-                    },
+            "Bar",
+            vec![
+                row(
+                    Key::Workspaces,
+                    "Show desktops in the bar",
+                    Control::Choice(
+                        vec!["Auto", "Always", "Never"],
+                        match c.general.workspaces {
+                            wimac_config::Workspaces::Auto => 0,
+                            wimac_config::Workspaces::Always => 1,
+                            wimac_config::Workspaces::Never => 2,
+                        },
+                    ),
                 ),
-            )],
-        ),
-        (
-            "Clock",
-            vec![row(
-                Key::ClockOpens,
-                "Clicking the clock opens",
-                Control::Choice(
-                    vec!["Notifications", "Today"],
-                    match c.general.clock_opens {
-                        wimac_config::ClockOpens::Notifications => 0,
-                        wimac_config::ClockOpens::Today => 1,
-                    },
+                row(
+                    Key::ClockOpens,
+                    "Clicking the clock opens",
+                    Control::Choice(
+                        vec!["Notifications", "Today"],
+                        match c.general.clock_opens {
+                            wimac_config::ClockOpens::Notifications => 0,
+                            wimac_config::ClockOpens::Today => 1,
+                        },
+                    ),
                 ),
-            )],
+            ],
         ),
         (
             "Island",
@@ -903,9 +902,9 @@ mod tests {
         c.dock.auto_hide = AutoHide::Never;
         c.general.workspaces = wimac_config::Workspaces::Never;
         let s = sections(&c);
-        assert_eq!(s.len(), 6);
-        assert_eq!(s[3].0, "Clock");
-        assert_eq!(s[2].0, "Desktops");
+        assert_eq!(s.len(), 5);
+        assert_eq!(s[2].0, "Bar");
+        assert_eq!(s[2].1[1].key, Key::ClockOpens);
         assert_eq!(
             s[2].1[0].control,
             Control::Choice(vec!["Auto", "Always", "Never"], 2)

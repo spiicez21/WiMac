@@ -28,7 +28,7 @@ If another app already owns a shortcut, WiMac logs that and skips it. For exampl
 
 ## Virtual desktops
 
-When you have more than one Windows virtual desktop, the bar shows one pill per desktop, with the current one highlighted. Click a pill to switch to that desktop, or **+** to create one. **Win+Alt+PageUp / PageDown** go to the previous / next desktop. Settings > Desktops > "Show desktops in the bar" sets when it appears: Auto (more than one desktop), Always or Never.
+When you have more than one Windows virtual desktop, the bar shows one pill per desktop, with the current one highlighted. Click a pill to switch to that desktop, or **+** to create one. **Win+Alt+PageUp / PageDown** go to the previous / next desktop. Settings > Bar > "Show desktops in the bar" sets when it appears: Auto (more than one desktop), Always or Never.
 
 Jumping more than one desktop away is instant. Windows only switches one desktop at a time, so WiMac turns off animation effects for this session only, about half a second, and never saves the change. One-step moves keep the usual slide.
 
@@ -36,4 +36,4 @@ WiMac reads the desktop list from Explorer's per-user registry state (read-only,
 
 ## Today panel
 
-**Win+Alt+T** opens the Today panel: a month calendar (Monday first, with arrows to change month) and live CPU, memory, battery and uptime figures, plus a button for Windows' notification centre. Settings > Clock > "Clicking the clock opens" can make the bar's clock open it too (the default stays Windows' notification centre). Everything is local, and CPU use is only sampled while the panel is open.
+**Win+Alt+T** opens the Today panel: a month calendar (Monday first, with arrows to change month) and live CPU, memory, battery and uptime figures, plus a button for Windows' notification centre. Settings > Bar > "Clicking the clock opens" can make the bar's clock open it too (the default stays Windows' notification centre). Everything is local, and CPU use is only sampled while the panel is open.

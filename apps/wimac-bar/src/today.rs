@@ -1,6 +1,6 @@
 //! "Today" panel data: a month calendar and a few system figures (M6
 //! widgets, see `docs/M6_PLAN.md` §5). Opt-in: the clock opens it only when
-//! Settings > Clock is set to "Today"; Win+Alt+T always opens it.
+//! Settings > Bar > "Clicking the clock opens" is "Today"; Win+Alt+T always opens it.
 //!
 //! All local: no network, nothing stored. CPU use is sampled only while the
 //! panel is open.
