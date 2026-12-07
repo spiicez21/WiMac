@@ -684,7 +684,7 @@ mod tests {
     fn cards_shrink_to_fit_but_not_too_far() {
         assert_eq!(card_width(3, 2000.0), CARD_W);
         let w = card_width(10, 1200.0);
-        assert!(w < CARD_W && w >= 120.0);
+        assert!((120.0..CARD_W).contains(&w));
         let (total, _) = size(10, w);
         assert!(total <= 1200.0 + 1e-3 || w == 120.0);
     }
