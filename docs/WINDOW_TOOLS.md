@@ -25,3 +25,11 @@ If another app already owns a shortcut, WiMac logs that and skips it. For exampl
 - **Minimise history** covers only windows minimised *with Win+Alt+M* while WiMac runs. Otherwise restore falls back to the top-most minimised window.
 - **Store (UWP) apps** host their windows in `ApplicationFrameHost`. Snapping works, but "next window of the same app" groups all Store apps together.
 - **Not yet verified on hardware:** Win+Alt+N with two or more displays, and mixed-DPI moves. The development machine has a single display.
+
+## Virtual desktops
+
+When you have more than one Windows virtual desktop, the bar shows one pill per desktop, with the current one highlighted. Click a pill to switch to that desktop, or **+** to create one. **Win+Alt+PageUp / PageDown** go to the previous / next desktop. Settings > Desktops > "Show desktops in the bar" sets when it appears: Auto (more than one desktop), Always or Never.
+
+Jumping more than one desktop away is instant. Windows only switches one desktop at a time, so WiMac turns off animation effects for this session only, about half a second, and never saves the change. One-step moves keep the usual slide.
+
+WiMac reads the desktop list from Explorer's per-user registry state (read-only, change-notified) and switches by sending the standard Win+Ctrl+← / → / D shortcuts. It doesn't use Windows' undocumented virtual-desktop interfaces (see docs/M6_PLAN.md). Switching doesn't work while an app running as administrator is in front: Windows blocks simulated keys to elevated apps, and WiMac shows a notice instead.

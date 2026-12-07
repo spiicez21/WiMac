@@ -57,6 +57,10 @@ const CLASS_NAME: PCWSTR = w!("WiMacBar");
 enum Zone {
     /// The WiMac mark and name: opens WiMac Settings.
     Brand,
+    /// A virtual-desktop pill: switches to that desktop.
+    Desktop(usize),
+    /// The "+" after the pills: creates a desktop.
+    NewDesktop,
     Volume,
     Network,
     Battery,
@@ -107,6 +111,8 @@ pub struct Bar {
     palette: Palette,
     name: Arc<Mutex<String>>,
     data: *mut WindowData,
+    /// When to show the virtual-desktop indicator.
+    workspaces: wimac_config::Workspaces,
 }
 
 impl Bar {
@@ -117,6 +123,7 @@ impl Bar {
         mode: Mode,
         palette: Palette,
         backdrop: Option<&crate::backdrop::Backdrop>,
+        workspaces: wimac_config::Workspaces,
     ) -> Result<Self> {
         let width_px = display.bounds.width().max(1);
         let height_px = display.to_physical(BAR_HEIGHT_DIP).max(1) as u32;
@@ -185,13 +192,29 @@ impl Bar {
             palette,
             name,
             data,
+            workspaces,
         })
     }
 
     /// Redraw the bar content. Caller must `Gfx::commit` afterwards.
     pub fn draw(&self, gfx: &Gfx, date: &str, time: &str, st: &Status) -> Result<()> {
-        *self.name.lock().unwrap_or_else(|p| p.into_inner()) =
-            format!("WiMac bar, {date} {time}, {}", status::describe(st));
+        let desktops = crate::workspaces::snapshot()
+            .filter(|d| crate::workspaces::visible(d.names.len(), self.workspaces));
+        let desk_text = desktops
+            .as_ref()
+            .map(|d| {
+                format!(
+                    ", {} ({} of {})",
+                    d.names[d.current.min(d.names.len() - 1)],
+                    d.current + 1,
+                    d.names.len()
+                )
+            })
+            .unwrap_or_default();
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = format!(
+            "WiMac bar{desk_text}, {date} {time}, {}",
+            status::describe(st)
+        );
         // Right to left: battery, network, volume (nearest the date first).
         let mut glyphs = Vec::new();
         if let Some((pct, charging)) = st.battery {
@@ -296,6 +319,45 @@ impl Bar {
                 (Zone::Clock, to_px(date_x - 4.0), to_px(w)),
                 (Zone::Brand, 0, to_px(PAD + 20.0 + label_w + 8.0)),
             ];
+            // Virtual desktops: a pill for the current one, dots for the
+            // others, then "+". Each has a 22 DIP click slot.
+            if let Some(d) = &desktops {
+                let mut dx = PAD + 20.0 + label_w + 18.0;
+                let cy = h / 2.0;
+                for i in 0..d.names.len() {
+                    let current = i == d.current;
+                    let wdt = if current { 16.0 } else { 6.0 };
+                    let b = if current { &primary } else { &secondary };
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: dx,
+                                top: cy - 3.0,
+                                right: dx + wdt,
+                                bottom: cy + 3.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        b,
+                    );
+                    zones.push((Zone::Desktop(i), to_px(dx - 4.0), to_px(dx + wdt + 4.0)));
+                    dx += wdt + 8.0;
+                }
+                // "+": two hairline strokes.
+                let (px0, pc) = (dx + 2.0, cy);
+                secondary.SetOpacity(0.8);
+                dc.DrawLine(at(px0, pc), at(px0 + 8.0, pc), &secondary, 1.2, None);
+                dc.DrawLine(
+                    at(px0 + 4.0, pc - 4.0),
+                    at(px0 + 4.0, pc + 4.0),
+                    &secondary,
+                    1.2,
+                    None,
+                );
+                secondary.SetOpacity(1.0);
+                zones.push((Zone::NewDesktop, to_px(px0 - 5.0), to_px(px0 + 13.0)));
+            }
             let mut x = date_x - 10.0;
             for (zone, (layout, iw, ih)) in &icons {
                 x -= 16.0;
@@ -442,6 +504,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some((Zone::Volume, l, r)) => open(PanelKind::Volume, l, r),
                 Some((Zone::Network | Zone::Battery, l, r)) => open(PanelKind::Control, l, r),
                 Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
+                Some((zone @ (Zone::Desktop(_) | Zone::NewDesktop), ..)) => {
+                    let to = match zone {
+                        Zone::Desktop(i) => i,
+                        _ => crate::workspaces::NEW_DESKTOP,
+                    };
+                    // SAFETY: posting to our own UI thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            d.owner_thread,
+                            crate::workspaces::WM_APP_DESKTOP_GO,
+                            WPARAM(to),
+                            LPARAM(0),
+                        )
+                    };
+                }
                 Some((Zone::Brand, ..)) => {
                     // SAFETY: posting to our own UI thread.
                     let _ = unsafe {

@@ -55,6 +55,21 @@ pub struct General {
     /// Hide the Windows taskbar while WiMac runs (opt-in; restored on quit,
     /// crash and safe mode; see ADR-015).
     pub hide_taskbar: bool,
+    /// Virtual-desktop indicator in the bar.
+    pub workspaces: Workspaces,
+}
+
+/// When the bar shows the virtual-desktop indicator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workspaces {
+    /// Only with more than one desktop.
+    #[default]
+    Auto,
+    /// Always, even with one desktop (shows the "+" to add one).
+    Always,
+    /// Never.
+    Never,
 }
 
 /// Visual settings.
