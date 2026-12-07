@@ -65,8 +65,6 @@ const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 150.0;
 const ICON: f32 = 32.0;
 const ICON_GAP: f32 = 10.0;
-/// Most icons per card (4 × 2).
-pub const MAX_ICONS: usize = 8;
 /// `DWM_CLOAKED_SHELL`: cloaked by the shell, e.g. on another desktop.
 const CLOAKED_SHELL: u32 = 2;
 
