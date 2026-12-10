@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows_core::{GUID, IUnknown, Interface, PCSTR, Ref, Result, implement, s};
+use windows_core::{GUID, IUnknown, IUnknownImpl, Interface, PCSTR, Ref, Result, implement, s};
 
 /// Class id of the effect (WiMac's own).
 pub const CLSID_RIM: GUID = GUID::from_u128(0x5a1c_7e2b_9f3d_4c61_8a0e_2b7d_4e19_c6a3);
@@ -94,7 +94,7 @@ fn compile() -> Option<Vec<u8>> {
             HLSL.len(),
             s!("wimac-rim"),
             None,
-            None::<&windows::Win32::Graphics::Direct3D::Fxc::ID3DInclude>,
+            None::<&windows::Win32::Graphics::Direct3D::ID3DInclude>,
             s!("main"),
             s!("ps_4_0_level_9_1"),
             D3DCOMPILE_OPTIMIZATION_LEVEL3,
