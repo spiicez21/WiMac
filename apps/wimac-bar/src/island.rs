@@ -49,9 +49,7 @@ use crate::uia::BarProvider;
 const CLASS_NAME: PCWSTR = w!("WiMacIsland");
 /// `WM_MOUSELEAVE` (WinUser.h); sent after `TrackMouseEvent(TME_LEAVE)`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const ANIM_TIMER: usize = 1;
 const COLLAPSE_TIMER: usize = 2;
-const FRAME_MS: u32 = 16;
 /// Morph duration.
 pub const MORPH_MS: f32 = 260.0;
 /// Pause before collapsing after the pointer leaves.
@@ -374,8 +372,8 @@ impl IslandData {
 
     fn ensure_timer(&self, was_running: bool) {
         if !was_running {
-            // SAFETY: a frame timer on our own window; killed when settled.
-            unsafe { SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, None) };
+            // Display-synced frames until the animation settles.
+            crate::frames::request(self.hwnd);
         }
     }
 
@@ -1582,10 +1580,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             d.dismiss_notification();
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == ANIM_TIMER => {
+        crate::frames::WM_APP_FRAME => {
+            crate::frames::ack(hwnd);
             if d.step() {
-                // SAFETY: our own window's timer.
-                let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
+                crate::frames::release(hwnd);
             }
             LRESULT(0)
         }

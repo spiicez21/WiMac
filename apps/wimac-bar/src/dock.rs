@@ -10,13 +10,16 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use std::time::Instant;
 use wimac_platform::DisplayInfo;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
 };
-use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionTarget};
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -191,10 +194,6 @@ const LIFT: f32 = 3.0;
 const BOUNCE_H: f32 = 5.0;
 /// Launch bounce duration.
 const BOUNCE_MS: f32 = 650.0;
-/// Animation frame interval.
-const FRAME_MS: u32 = 16;
-/// Animation timer id on the dock window.
-const ANIM_TIMER: usize = 1;
 /// Delay before hiding after the pointer leaves.
 const HIDE_DELAY_TIMER: usize = 2;
 const HIDE_DELAY_MS: u32 = 500;
@@ -279,12 +278,47 @@ pub fn bounce_height(elapsed_ms: f32) -> f32 {
 
 /// Pure: ease `current` toward `target` by one frame; snaps when close.
 pub fn ease(current: f32, target: f32) -> f32 {
-    let next = current + (target - current) * 0.3;
+    ease_dt(current, target, 1000.0 / 60.0)
+}
+
+/// Pure: [`ease`] for a frame `dt_ms` long, so motion takes the same time at
+/// 60, 120 or 144 Hz (30% of the way per 60 Hz frame).
+pub fn ease_dt(current: f32, target: f32, dt_ms: f32) -> f32 {
+    let k = 1.0 - 0.7f32.powf(dt_ms.clamp(0.0, 100.0) / (1000.0 / 60.0));
+    let next = current + (target - current) * k;
     if (next - target).abs() < 0.01 {
         target
     } else {
         next
     }
+}
+
+/// Dock slide (auto-hide) duration.
+const SLIDE_MS: f32 = 280.0;
+/// One-shot timer that finishes a compositor slide.
+const SLIDE_TIMER: usize = 5;
+
+/// A slide run by the compositor: hide progress from `from` to `to`.
+#[derive(Debug, Clone, Copy)]
+struct Slide {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+/// Pure: ease-out cubic.
+fn ease_out(p: f32) -> f32 {
+    1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Pure: the cubic a compositor animation needs to move `delta` px with
+/// ease-out over `secs`: (linear, quadratic, cubic) coefficients.
+pub fn ease_out_cubic_coefficients(delta: f32, secs: f32) -> (f32, f32, f32) {
+    (
+        3.0 * delta / secs,
+        -3.0 * delta / secs.powi(2),
+        delta / secs.powi(3),
+    )
 }
 
 /// Pure: top-left (px) of a dock of `size` px centred at the bottom of `work`.
@@ -368,6 +402,14 @@ struct DockData {
     bounce: std::cell::RefCell<Vec<Option<std::time::Instant>>>,
     /// Whether the animation timer is running.
     animating: Cell<bool>,
+    /// Time of the last animation frame (for time-based easing).
+    last_frame: Cell<Option<Instant>>,
+    /// The dock's visual: the compositor animates its offset when sliding.
+    visual: IDCompositionVisual2,
+    /// Window size when not sliding, in px.
+    size_px: (i32, i32),
+    /// A compositor slide in progress.
+    slide: Cell<Option<Slide>>,
     /// Reduced motion: jump straight to end states, no bounce.
     reduced_motion: bool,
     owner_thread: u32,
@@ -542,19 +584,110 @@ impl DockData {
             let _ = self.draw();
             return;
         }
+        // Hide/show slides run on the compositor, not per frame here.
+        self.update_slide();
         if !self.animating.replace(true) {
-            // SAFETY: a timer on our own window; killed when motion settles.
-            unsafe { SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, None) };
+            self.last_frame.set(None);
+            // Display-synced frames until the magnification settles.
+            crate::frames::request(self.hwnd);
+        }
+    }
+
+    /// Start a compositor slide if the hide target changed.
+    fn update_slide(&self) {
+        let target = self.hide_target();
+        let heading = self.slide.get().map(|s| s.to).unwrap_or(self.hide_t.get());
+        if target == heading {
+            return;
+        }
+        let from = self
+            .slide
+            .get()
+            .map(|s| self.slide_now(s))
+            .unwrap_or(self.hide_t.get());
+        if self.start_slide(from, target).is_err() {
+            // Compositor animation unavailable: jump.
+            self.hide_t.set(target);
+            self.place();
+        }
+    }
+
+    fn slide_now(&self, s: Slide) -> f32 {
+        let p = s.start.elapsed().as_secs_f32() * 1000.0 / SLIDE_MS;
+        s.from + (s.to - s.from) * ease_out(p)
+    }
+
+    /// Hand the slide to the compositor: the window spans the whole travel
+    /// for its duration and the visual's offset follows one cubic curve, so
+    /// no CPU work happens per frame.
+    fn start_slide(&self, from: f32, to: f32) -> windows_core::Result<()> {
+        let span = (self.hidden_y - self.shown_y) as f32;
+        let secs = SLIDE_MS / 1000.0;
+        let delta = (to - from) * span;
+        let (l1, l2, l3) = ease_out_cubic_coefficients(delta, secs);
+        // SAFETY: our own window and composition objects.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                self.x,
+                self.shown_y,
+                self.size_px.0,
+                self.size_px.1 + span as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let anim = self.gfx.dcomp.CreateAnimation()?;
+            anim.AddCubic(0.0, from * span, l1, l2, l3)?;
+            anim.End(f64::from(secs), to * span)?;
+            self.visual.SetOffsetY(&anim)?;
+            self.gfx.commit()?;
+            SetTimer(Some(self.hwnd), SLIDE_TIMER, SLIDE_MS as u32 + 20, None);
+        }
+        self.slide.set(Some(Slide {
+            from,
+            to,
+            start: Instant::now(),
+        }));
+        Ok(())
+    }
+
+    /// The slide ended: park the window at its final place, offset back to 0.
+    fn finish_slide(&self) {
+        // SAFETY: our own window's timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SLIDE_TIMER) };
+        if let Some(s) = self.slide.take() {
+            self.hide_t.set(s.to);
+            // SAFETY: our own visual and window.
+            unsafe {
+                let _ = self.visual.SetOffsetY2(0.0);
+                let y = slide_y(self.shown_y, self.hidden_y, s.to);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    self.x,
+                    y,
+                    self.size_px.0,
+                    self.size_px.1,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = self.gfx.commit();
         }
     }
 
     /// Advance one frame; returns true when everything has settled.
     fn step(&self) -> bool {
         let hover = self.hover.get();
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .replace(Some(now))
+            .map(|t| now.duration_since(t).as_secs_f32() * 1000.0)
+            .unwrap_or(1000.0 / 60.0);
         let mut settled = true;
         for (i, v) in self.magnify.borrow_mut().iter_mut().enumerate() {
             let t = magnify_target(i, hover);
-            *v = ease(*v, t);
+            *v = ease_dt(*v, t, dt);
             settled &= *v == t;
         }
         for b in self.bounce.borrow_mut().iter_mut() {
@@ -563,13 +696,6 @@ impl DockData {
             }
             settled &= b.is_none();
         }
-        let target = self.hide_target();
-        let t = ease(self.hide_t.get(), target);
-        if t != self.hide_t.get() {
-            self.hide_t.set(t);
-            self.place();
-        }
-        settled &= t == target;
         settled
     }
 
@@ -715,7 +841,7 @@ impl Dock {
             );
         }
         // SAFETY: valid device/window; non-zero surface size.
-        let (target, surface) = unsafe {
+        let (target, surface, visual) = unsafe {
             let target = gfx.dcomp.CreateTargetForHwnd(hwnd, true)?;
             let visual = gfx.dcomp.CreateVisual()?;
             let surface = gfx.dcomp.CreateSurface(
@@ -726,7 +852,7 @@ impl Dock {
             )?;
             visual.SetContent(&surface)?;
             target.SetRoot(&visual)?;
-            (target, surface)
+            (target, surface, visual)
         };
         let backdrop_target = backdrop.and_then(|b| b.attach(hwnd).ok());
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
@@ -750,6 +876,10 @@ impl Dock {
             magnify: std::cell::RefCell::new(vec![0.0; n_items]),
             bounce: std::cell::RefCell::new(vec![None; n_items]),
             animating: Cell::new(false),
+            last_frame: Cell::new(None),
+            visual: visual.clone(),
+            size_px: size,
+            slide: Cell::new(None),
             reduced_motion,
             // SAFETY: no preconditions.
             owner_thread: unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
@@ -843,7 +973,7 @@ impl Dock {
             left: r.left,
             top: d.shown_y,
             right: r.right,
-            bottom: d.shown_y + (r.bottom - r.top),
+            bottom: d.shown_y + d.size_px.1,
         }
     }
 
@@ -968,14 +1098,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             d.animate();
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == ANIM_TIMER => {
+        crate::frames::WM_APP_FRAME => {
+            crate::frames::ack(hwnd);
             let settled = d.step();
             let _ = d.draw();
             if settled {
-                // SAFETY: our own window's timer.
-                let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
+                crate::frames::release(hwnd);
                 d.animating.set(false);
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SLIDE_TIMER => {
+            d.finish_slide();
             LRESULT(0)
         }
         // SAFETY: default handling for everything else.
@@ -1077,6 +1211,26 @@ mod tests {
         assert_eq!(slide_y(1500, 1597, 1.0), 1597);
         assert_eq!(slide_y(1500, 1600, 0.5), 1550);
         assert_eq!(slide_y(1500, 1600, 2.0), 1600);
+    }
+
+    #[test]
+    fn easing_takes_the_same_time_at_any_refresh_rate() {
+        // One 60 Hz frame equals two 120 Hz frames.
+        let a = ease_dt(0.0, 1.0, 1000.0 / 60.0);
+        let b = ease_dt(ease_dt(0.0, 1.0, 500.0 / 60.0), 1.0, 500.0 / 60.0);
+        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        assert_eq!(ease(0.0, 1.0), a);
+    }
+
+    #[test]
+    fn slide_curve_lands_on_target_with_zero_speed() {
+        let (delta, t) = (100.0f32, 0.28f32);
+        let (l1, l2, l3) = ease_out_cubic_coefficients(delta, t);
+        let at = |x: f32| l1 * x + l2 * x * x + l3 * x * x * x;
+        assert!((at(t) - delta).abs() < 1e-2, "ends at the target");
+        let speed_end = l1 + 2.0 * l2 * t + 3.0 * l3 * t * t;
+        assert!(speed_end.abs() < 1e-2, "eases out to rest");
+        assert!(at(t / 2.0) > delta / 2.0, "front-loaded");
     }
 
     #[test]
