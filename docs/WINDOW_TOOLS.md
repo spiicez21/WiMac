@@ -51,3 +51,15 @@ If another app already uses a Win+Alt shortcut, WiMac uses **Ctrl+Win+Alt** with
 ## Desktop overview
 
 **Win+Alt+Tab** (or Ctrl+Win+Alt+Tab if another app owns it) shows every virtual desktop as a card with the icons of the apps open on it. The current desktop is marked with a dot. Use ← / → and Enter, a number key 1–9, or a click to switch; Esc or clicking away closes it. Windows are matched to desktops with Windows' documented `IVirtualDesktopManager`. The list is gathered once when the overview opens, with no polling.
+
+## The island (notch)
+
+Besides now playing and notifications, the island shows:
+- **Volume:** a short card with the level when you change it (keys, mixer or another app).
+- **Charging and low battery:** a green card when you plug in; amber below 15% and red below 5% while on battery.
+- **Microphone and camera in use:** an orange (microphone) and green (camera) dot on the notch while any app uses them. The notch appears just for the dots when nothing is playing. WiMac reads the same per-user record Windows' own privacy indicator uses, read-only and event-driven.
+- **Live activities from modules**, such as the Pomodoro timer counting down, while nothing is playing (needs the module's `island` permission).
+
+Turn off the cards with `island.status = false` and the dots with `island.privacy = false` in `config.toml`.
+
+Caps Lock and input-language indicators are left out on purpose: watching them system-wide would need a global keyboard hook, which sees every key you type.

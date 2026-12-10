@@ -61,6 +61,8 @@ pub struct Item {
 struct Shared {
     items: Vec<Item>,
     notices: VecDeque<String>,
+    /// The latest live activity: (module id, text).
+    activity: Option<(String, String)>,
 }
 
 /// Pure: apply a validated message to the item list; returns a notice text
@@ -91,6 +93,8 @@ fn apply(items: &mut Vec<Item>, module: &str, msg: ToHost) -> Result<Option<Stri
             Ok(None)
         }
         ToHost::Notice { text } => Ok(Some(text)),
+        // Live activities are kept by the host (see `serve`).
+        ToHost::ActivitySet { .. } | ToHost::ActivityClear => Ok(None),
         ToHost::Hello { .. } => Err(IpcError::Invalid("hello already received".into())),
     }
 }
@@ -161,6 +165,14 @@ impl ModuleHost {
             .unwrap_or_default()
     }
 
+    /// The live activity to show in the island, if any module set one.
+    pub fn activity(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.activity.as_ref().map(|(_, t)| t.clone()))
+    }
+
     /// Notices received since the last call.
     pub fn take_notices(&self) -> Vec<String> {
         self.shared
@@ -229,6 +241,9 @@ fn supervise(
         // Its items go away with it.
         if let Ok(mut s) = shared.lock() {
             s.items.retain(|i| i.module != cfg.id);
+            if s.activity.as_ref().is_some_and(|(m, _)| *m == cfg.id) {
+                s.activity = None;
+            }
         }
         post(ui, WM_APP_MODULE, 0);
         if stop.load(Ordering::SeqCst) {
@@ -362,6 +377,15 @@ fn serve(
             .unwrap_or(0);
         let outcome = validate(&env.msg, &granted, count).and_then(|_| {
             let mut s = shared.lock().map_err(|_| IpcError::Io("poisoned".into()))?;
+            match &env.msg {
+                ToHost::ActivitySet { text } => s.activity = Some((cfg.id.clone(), text.clone())),
+                ToHost::ActivityClear => {
+                    if s.activity.as_ref().is_some_and(|(m, _)| *m == cfg.id) {
+                        s.activity = None;
+                    }
+                }
+                _ => {}
+            }
             let notice = apply(&mut s.items, &cfg.id, env.msg)?;
             if let Some(n) = notice {
                 s.notices.push_back(n);

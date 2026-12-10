@@ -24,7 +24,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use wimac_ipc::{CAP_BAR_ITEM, CAP_NOTICE, IpcError};
+pub use wimac_ipc::{CAP_BAR_ITEM, CAP_ISLAND, CAP_NOTICE, IpcError};
 #[cfg(windows)]
 use wimac_ipc::{CONTRACT, PIPE_ARG, ToHost, ToModule, pipe::Pipe};
 
@@ -123,6 +123,17 @@ impl Module {
     /// Show a short notice (needs `notice`).
     pub fn notice(&self, text: &str) -> Result<(), IpcError> {
         self.send(&ToHost::Notice { text: text.into() })
+    }
+
+    /// Show a live activity in the notch while nothing is playing (needs
+    /// `island`): up to 32 characters, e.g. "Focus 18:42".
+    pub fn set_activity(&self, text: &str) -> Result<(), IpcError> {
+        self.send(&ToHost::ActivitySet { text: text.into() })
+    }
+
+    /// Remove the live activity.
+    pub fn clear_activity(&self) -> Result<(), IpcError> {
+        self.send(&ToHost::ActivityClear)
     }
 
     /// Wait for the next event. Returns `None` once the connection is gone;
