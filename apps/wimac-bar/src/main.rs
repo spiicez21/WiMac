@@ -57,6 +57,8 @@ mod policy;
 #[cfg(windows)]
 mod privacy;
 #[cfg(windows)]
+mod quick;
+#[cfg(windows)]
 mod radios;
 #[cfg(windows)]
 mod running;
@@ -449,8 +451,10 @@ mod app {
         in_use: &crate::privacy::InUse,
         demo: bool,
         live: Option<String>,
+        focus: bool,
     ) {
         if let Some(i) = island {
+            i.set_focus(focus);
             let on = config.island.privacy;
             i.set_privacy(
                 demo || (on && !in_use.mic.is_empty()),
@@ -458,6 +462,19 @@ mod app {
             );
             i.set_live(live);
         }
+    }
+
+    /// The notch's live text: a running quick timer, else a module's activity.
+    fn live_text(
+        timer_end: Option<Instant>,
+        modules: &crate::module_host::ModuleHost,
+    ) -> Option<String> {
+        timer_end
+            .map(|end| {
+                let left = end.saturating_duration_since(Instant::now());
+                crate::quick::countdown(left.as_millis().div_ceil(1000) as u64)
+            })
+            .or_else(|| modules.activity())
     }
 
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
@@ -645,10 +662,29 @@ mod app {
         // Island extras: mic/camera dots (event-driven) and volume/battery
         // cards, which appear only on real changes after start-up.
         let _privacy_watch = crate::privacy::Watcher::start(ui_thread);
+        // Focus: WiMac's own switch, or Windows' Do Not Disturb (watched).
+        let mut focus_on = false;
+        let mut dnd = crate::privacy::windows_dnd();
+        let _dnd_watch = crate::privacy::Watcher::start_for(
+            crate::privacy::NOTIFICATION_SETTINGS,
+            crate::privacy::WM_APP_DND,
+            ui_thread,
+        );
+        // Quick timer: end time, 1 s thread timer while running, and its menu.
+        let mut timer_end: Option<Instant> = None;
+        let mut timer_tick: usize = 0;
+        let mut quick_menu: Option<(crate::menu::Menu, Vec<crate::quick::QuickAction>)> = None;
         let mut in_use = crate::privacy::read();
         let mut last_status = sources.read();
         let demo_privacy = std::env::var_os("WIMAC_PRIVACY_DEMO").is_some();
-        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+        island_extras(
+            &island,
+            &config,
+            &in_use,
+            demo_privacy,
+            live_text(timer_end, &modules),
+            focus_on || dnd,
+        );
         if std::env::var_os("WIMAC_ISLAND_HUD").is_some()
             && let Some(i) = &island
         {
@@ -852,13 +888,104 @@ mod app {
                         );
                         continue;
                     }
+                    crate::privacy::WM_APP_DND => {
+                        dnd = crate::privacy::windows_dnd();
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
+                        continue;
+                    }
+                    crate::island::WM_APP_ISLAND_MENU => {
+                        quick_menu = None;
+                        let Some(display) = Win32DisplayProvider
+                            .displays()
+                            .ok()
+                            .and_then(|ds| ds.into_iter().next())
+                        else {
+                            continue;
+                        };
+                        let rows = crate::quick::menu(timer_end.is_some(), focus_on);
+                        let spec = crate::menu::MenuSpec {
+                            items: rows.iter().map(|r| r.0.clone()).collect(),
+                            tag: crate::quick::MENU_TAG,
+                            anchor: (
+                                (msg.lParam.0 & 0xFFFF) as i16 as i32,
+                                ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
+                            ),
+                            monitor: (display.bounds.left, display.bounds.right),
+                            dpi: display.dpi,
+                            mode: theme::resolve(
+                                config.appearance.theme,
+                                theme::system_uses_light_theme(),
+                            ),
+                            owner_thread: ui_thread,
+                            drop_down: true,
+                        };
+                        match crate::menu::Menu::open(gfx.clone(), backdrop.as_deref(), spec) {
+                            Ok(m) => {
+                                quick_menu = Some((m, rows.into_iter().map(|r| r.1).collect()))
+                            }
+                            Err(e) => eprintln!("wimac-bar: quick menu failed: {e}"),
+                        }
+                        continue;
+                    }
+                    WM_TIMER if timer_tick != 0 && msg.wParam.0 == timer_tick => {
+                        if timer_end.is_some_and(|end| Instant::now() >= end) {
+                            timer_end = None;
+                            // SAFETY: killing our own thread timer.
+                            let _ = unsafe { KillTimer(None, timer_tick) };
+                            timer_tick = 0;
+                            if let Some(i) = &island {
+                                i.show_hud(crate::island::Hud {
+                                    glyph: '\u{E916}',
+                                    label: "Timer done".into(),
+                                    level: None,
+                                    tint: 0x8CC0EA,
+                                });
+                            }
+                            // SAFETY: plays the default system sound.
+                            let _ = unsafe {
+                                windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                                    windows::Win32::UI::WindowsAndMessaging::MB_OK,
+                                )
+                            };
+                        }
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
+                        continue;
+                    }
                     crate::privacy::WM_APP_PRIVACY => {
                         in_use = crate::privacy::read();
-                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
                         continue;
                     }
                     crate::module_host::WM_APP_MODULE => {
-                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
                         crate::module_host::set_items(modules.items());
                         for text in modules.take_notices() {
                             crate::notice::report(text);
@@ -956,7 +1083,14 @@ mod app {
                         dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
                         dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         island = build_island(&gfx, &icons, &media, &config);
-                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
                         continue;
                     }
                     WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_LAUNCHER => {
@@ -1218,11 +1352,53 @@ mod app {
                                 theme::system_uses_light_theme(),
                             ),
                             owner_thread: ui_thread,
+                            drop_down: false,
                         };
                         match crate::menu::Menu::open(gfx.clone(), backdrop.as_deref(), spec) {
                             Ok(m) => dock_menu = Some((m, item, actions)),
                             Err(e) => eprintln!("wimac-bar: dock menu failed: {e}"),
                         }
+                        continue;
+                    }
+                    crate::menu::WM_APP_MENU_PICK if msg.wParam.0 == crate::quick::MENU_TAG => {
+                        let Some((_menu, actions)) = quick_menu.take() else {
+                            continue;
+                        };
+                        let Some(action) = usize::try_from(msg.lParam.0)
+                            .ok()
+                            .and_then(|i| actions.get(i).copied())
+                        else {
+                            continue;
+                        };
+                        use crate::quick::QuickAction;
+                        match action {
+                            QuickAction::Timer(min) => {
+                                timer_end = Some(
+                                    Instant::now()
+                                        + std::time::Duration::from_secs(u64::from(min) * 60),
+                                );
+                                if timer_tick == 0 {
+                                    // SAFETY: thread timer without callback; killed when done.
+                                    timer_tick = unsafe { SetTimer(None, 0, 1000, None) };
+                                }
+                            }
+                            QuickAction::CancelTimer => {
+                                timer_end = None;
+                                // SAFETY: killing our own thread timer.
+                                let _ = unsafe { KillTimer(None, timer_tick) };
+                                timer_tick = 0;
+                            }
+                            QuickAction::FocusOn => focus_on = true,
+                            QuickAction::FocusOff => focus_on = false,
+                        }
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
                         continue;
                     }
                     crate::menu::WM_APP_MENU_PICK => {
@@ -1272,6 +1448,10 @@ mod app {
                     }
                     crate::notify::WM_APP_NOTIF => {
                         while let Some(n) = notifications.as_ref().and_then(|n| n.next()) {
+                            // Focus holds them: Windows keeps them in its centre.
+                            if focus_on || dnd {
+                                continue;
+                            }
                             if let Some(i) = &island {
                                 i.show_notification(n);
                             }
@@ -1306,7 +1486,14 @@ mod app {
                         dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         drop(island.take());
                         island = build_island(&gfx, &icons, &media, &config);
-                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+                        island_extras(
+                            &island,
+                            &config,
+                            &in_use,
+                            demo_privacy,
+                            live_text(timer_end, &modules),
+                            focus_on || dnd,
+                        );
                         continue;
                     }
                     _ => {}

@@ -245,6 +245,8 @@ pub struct MenuSpec {
     pub mode: Mode,
     /// UI thread that receives the pick.
     pub owner_thread: u32,
+    /// Open below the anchor (from the top of the screen) instead of above.
+    pub drop_down: bool,
 }
 
 /// An open menu. Dropping it destroys the window.
@@ -267,7 +269,11 @@ impl Menu {
             .fold(0.0, f32::max);
         let (w, h) = menu_size(spec.items.len(), text_w);
         let size = ((w * s).round() as i32, (h * s).round() as i32);
-        let (x, y) = place(spec.anchor, size, spec.monitor, (6.0 * s).round() as i32);
+        let gap = (6.0 * s).round() as i32;
+        let (x, mut y) = place(spec.anchor, size, spec.monitor, gap);
+        if spec.drop_down {
+            y = spec.anchor.1 + gap;
+        }
         // SAFETY: class registered; valid arguments; no create params.
         let hwnd = unsafe {
             CreateWindowExW(

@@ -34,8 +34,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_HAND,
     KillTimer, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowLongPtrW, ShowWindow, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -115,6 +116,10 @@ pub const NOTIF_CARD: (f32, f32, f32) = (NOTIF.0, NOTIF.1, NOTIF_R);
 pub const HUD_CARD: (f32, f32, f32) = (280.0, 40.0, 16.0);
 /// How long a HUD card stays.
 pub const HUD_MS: u32 = 1600;
+/// Thread message: open the quick-actions menu; `lParam` = anchor (x, y)
+/// in screen px, the bottom centre of the notch or the clock.
+pub const WM_APP_ISLAND_MENU: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 27;
+
 /// The notch with nothing but a privacy dot.
 const STUB: (f32, f32, f32) = (96.0, 26.0, 10.0);
 /// The notch showing a module's live activity.
@@ -344,6 +349,8 @@ struct IslandData {
     live: RefCell<Option<String>>,
     /// Microphone / camera in use (privacy dots).
     privacy: Cell<(bool, bool)>,
+    /// Focus is on (moon).
+    focus: Cell<bool>,
     notif_icon: RefCell<Option<IWICBitmapSource>>,
     /// Notification show progress 0..=1 and its animation.
     n_t: Cell<f32>,
@@ -491,6 +498,7 @@ impl IslandData {
             || self.notif.borrow().is_some()
             || self.hud.borrow().is_some()
             || self.live.borrow().is_some()
+            || self.focus.get()
             || mic
             || cam;
         // SAFETY: our own window.
@@ -511,8 +519,9 @@ impl IslandData {
         let has_player = self.now.borrow().is_some();
         let has_live = self.live.borrow().is_some();
         let (mic, cam) = self.privacy.get();
+        let focus = self.focus.get();
         let nv = self.notif_visible();
-        if !has_player && !has_live && !mic && !cam && nv <= 0.0 {
+        if !has_player && !has_live && !mic && !cam && !focus && nv <= 0.0 {
             return None;
         }
         let base = if has_player {
@@ -595,6 +604,14 @@ impl IslandData {
             return;
         }
         *self.live.borrow_mut() = text;
+        self.refresh_visibility();
+        self.apply();
+    }
+
+    fn set_focus(&self, on: bool) {
+        if self.focus.replace(on) == on {
+            return;
+        }
         self.refresh_visibility();
         self.apply();
     }
@@ -1057,7 +1074,8 @@ impl IslandData {
             }
             // Privacy dots at the right end: orange microphone, green camera.
             let (mic, cam) = self.privacy.get();
-            if (mic || cam) && la > 0.0 && t < 0.5 {
+            let focus = self.focus.get();
+            if (mic || cam || focus) && la > 0.0 && t < 0.5 {
                 let mut x = left + w - 12.0;
                 for (on, rgb) in [(cam, (0.25, 0.73, 0.31)), (mic, (0.96, 0.62, 0.04))] {
                     if on {
@@ -1082,6 +1100,18 @@ impl IslandData {
                         );
                         x -= 11.0;
                     }
+                }
+                if focus {
+                    let (ml, mw, mh) = g.layout("\u{E708}", &g.icons)?;
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: x - mw / 2.0,
+                            Y: top + (h - mh) / 2.0,
+                        },
+                        &ml,
+                        &brush(0.85 * la)?,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
                 }
             }
             // Quick status card: glyph, label, level bar.
@@ -1357,6 +1387,7 @@ impl Island {
             hud: RefCell::new(None),
             live: RefCell::new(None),
             privacy: Cell::new((false, false)),
+            focus: Cell::new(false),
             notif_icon: RefCell::new(None),
             n_t: Cell::new(0.0),
             n_from: Cell::new(0.0),
@@ -1404,6 +1435,14 @@ impl Island {
         // SAFETY: `data` is valid while the island lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
             d.set_live(text);
+        }
+    }
+
+    /// Focus on: a moon on the notch.
+    pub fn set_focus(&self, on: bool) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.set_focus(on);
         }
     }
 
@@ -1495,6 +1534,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             d.tracking.set(false);
             // SAFETY: one-shot timer on our own window.
             unsafe { SetTimer(Some(hwnd), COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None) };
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            // Quick actions (timers, Focus), anchored under the notch.
+            let s = d.scale();
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            // SAFETY: valid window and out-pointer.
+            let _ =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr) };
+            if let Some((l, w, h, _)) = d.notch_now() {
+                let ax = (wr.left + ((l + w / 2.0) * s) as i32) as u16 as isize;
+                let ay = (wr.top + (h * s) as i32) as u16 as isize;
+                // SAFETY: the island lives on the UI thread; post to it.
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        windows::Win32::System::Threading::GetCurrentThreadId(),
+                        WM_APP_ISLAND_MENU,
+                        WPARAM(0),
+                        LPARAM(ax | (ay << 16)),
+                    )
+                };
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {

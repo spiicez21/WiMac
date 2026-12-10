@@ -63,3 +63,7 @@ Besides now playing and notifications, the island shows:
 Turn off the cards with `island.status = false` and the dots with `island.privacy = false` in `config.toml`.
 
 Caps Lock and input-language indicators are left out on purpose: watching them system-wide would need a global keyboard hook, which sees every key you type.
+
+**Quick actions:** right-click the notch, or the clock in the bar, for:
+- **5, 10 or 25-minute timers.** The countdown shows in the notch, and when it ends you get a "Timer done" card and the system sound.
+- **Focus:** WiMac stops popping up new notifications (Windows still keeps them in its notification centre), and a moon shows on the notch. Focus also turns on by itself while Windows' Do Not Disturb is on.
