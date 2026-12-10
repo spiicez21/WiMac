@@ -277,6 +277,7 @@ pub fn bounce_height(elapsed_ms: f32) -> f32 {
 }
 
 /// Pure: ease `current` toward `target` by one frame; snaps when close.
+#[cfg(test)]
 pub fn ease(current: f32, target: f32) -> f32 {
     ease_dt(current, target, 1000.0 / 60.0)
 }
