@@ -31,6 +31,8 @@ mod diag;
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
+mod frames;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod icons;
