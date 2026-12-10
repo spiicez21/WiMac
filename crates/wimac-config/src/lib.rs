@@ -142,8 +142,6 @@ pub struct Island {
     pub status: bool,
     /// Microphone and camera in-use dots on the island.
     pub privacy: bool,
-    /// Liquid-glass rim light and motion sheen on the island (GPU shader).
-    pub glass: bool,
 }
 
 impl Default for Island {
@@ -153,7 +151,6 @@ impl Default for Island {
             notifications: true,
             status: true,
             privacy: true,
-            glass: true,
         }
     }
 }
