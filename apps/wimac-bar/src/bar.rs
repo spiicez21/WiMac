@@ -27,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     GetWindowRect, IDC_ARROW, LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SetWindowLongPtrW, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_GETOBJECT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_GETOBJECT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -496,6 +497,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         (WM_TIMECHANGE, Some(d)) => post(d, WM_APP_REDRAW),
         // AC/battery changes are broadcast to every top-level window.
         (WM_POWERBROADCAST, Some(d)) => post(d, WM_APP_STATUS),
+        (WM_RBUTTONUP, Some(d)) => {
+            // Right-click the clock: quick actions (timers, Focus).
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let clock = d
+                .zones
+                .borrow()
+                .iter()
+                .find(|(z, l, r)| matches!(z, Zone::Clock) && x >= *l && x < *r)
+                .map(|(_, l, r)| (*l, *r));
+            if let Some((l, r)) = clock {
+                let mut wr = RECT::default();
+                // SAFETY: valid window and out-pointer.
+                let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                let ax = (wr.left + (l + r) / 2) as u16 as isize;
+                let ay = wr.bottom as u16 as isize;
+                // SAFETY: posting to our own UI thread.
+                let _ = unsafe {
+                    PostThreadMessageW(
+                        d.owner_thread,
+                        crate::island::WM_APP_ISLAND_MENU,
+                        WPARAM(0),
+                        LPARAM(ax | (ay << 16)),
+                    )
+                };
+            }
+            return LRESULT(0);
+        }
         (WM_LBUTTONUP, Some(d)) => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let hit = d

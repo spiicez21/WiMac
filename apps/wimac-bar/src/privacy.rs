@@ -153,6 +153,32 @@ fn using(capability: &str) -> Vec<String> {
     apps
 }
 
+/// Windows' notification settings (Do Not Disturb lives here).
+pub const NOTIFICATION_SETTINGS: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+/// Thread message: notification settings (Do Not Disturb) may have changed.
+pub const WM_APP_DND: u32 = WM_APP + 28;
+
+/// Is Windows' Do Not Disturb on? Reads `NOC_GLOBAL_SETTING_TOASTS_ENABLED`
+/// (0 = banners off). Best effort: absent means off.
+pub fn windows_dnd() -> bool {
+    let mut v = 1u32;
+    let mut len = 4u32;
+    // SAFETY: valid 4-byte out-buffer; read-only query.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(NOTIFICATION_SETTINGS),
+            &HSTRING::from("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+            windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+    };
+    ok.is_ok() && v == 0
+}
+
 /// Read who is using the microphone and camera now.
 pub fn read() -> InUse {
     InUse {
@@ -168,14 +194,19 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Start watching; changes are posted to `ui_thread`.
+    /// Start watching the consent store; changes are posted to `ui_thread`.
     pub fn start(ui_thread: u32) -> Option<Self> {
+        Self::start_for(STORE, WM_APP_PRIVACY, ui_thread)
+    }
+
+    /// Watch any per-user key (and its subkeys); post `msg` on change.
+    pub fn start_for(key: &'static str, msg: u32, ui_thread: u32) -> Option<Self> {
         // SAFETY: unnamed manual-reset event, closed in Drop.
         let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         let raw = stop.0 as isize;
         let thread = std::thread::Builder::new()
-            .name("wimac-privacy".into())
-            .spawn(move || watch(HANDLE(raw as *mut _), ui_thread))
+            .name("wimac-regwatch".into())
+            .spawn(move || watch(HANDLE(raw as *mut _), ui_thread, key, msg))
             .ok();
         Some(Self { stop, thread })
     }
@@ -193,13 +224,13 @@ impl Drop for Watcher {
     }
 }
 
-fn watch(stop: HANDLE, ui: u32) {
+fn watch(stop: HANDLE, ui: u32, key: &str, msg: u32) {
     let mut hkey = HKEY::default();
     // SAFETY: read/notify access to a per-user key; closed below.
     if unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            &HSTRING::from(STORE),
+            &HSTRING::from(key),
             None,
             KEY_READ | KEY_NOTIFY,
             &mut hkey,
@@ -235,7 +266,7 @@ fn watch(stop: HANDLE, ui: u32) {
             break;
         }
         // SAFETY: plain message to the UI thread.
-        let _ = unsafe { PostThreadMessageW(ui, WM_APP_PRIVACY, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostThreadMessageW(ui, msg, WPARAM(0), LPARAM(0)) };
     }
     // SAFETY: our own handles.
     unsafe {
