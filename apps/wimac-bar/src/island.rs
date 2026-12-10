@@ -349,6 +349,10 @@ struct IslandData {
     privacy: Cell<(bool, bool)>,
     /// Focus is on (moon).
     focus: Cell<bool>,
+    /// Liquid-glass rim light (custom shader) on the notch.
+    glass: Cell<bool>,
+    /// When the island was created: the clock for the breathing glow.
+    born: Instant,
     notif_icon: RefCell<Option<IWICBitmapSource>>,
     /// Notification show progress 0..=1 and its animation.
     n_t: Cell<f32>,
@@ -482,11 +486,105 @@ impl IslandData {
                 done = false;
             }
         }
+        // The album glow breathes while the expanded player is hovered.
+        if self.breathing() {
+            done = false;
+        }
         self.apply();
         if done {
             self.update_progress_timer();
         }
         done
+    }
+
+    /// The expanded player is open, playing and hovered, with glass on.
+    fn breathing(&self) -> bool {
+        self.glass.get()
+            && !self.reduced_motion
+            && self.hover.get()
+            && self.t.get() > 0.99
+            && self.now.borrow().as_ref().is_some_and(|n| n.playing)
+    }
+
+    /// Glow scale: a slow 4% swell while breathing, else 1.
+    fn breath(&self) -> f32 {
+        if self.breathing() {
+            1.0 + 0.04 * (self.born.elapsed().as_secs_f32() * 1.6).sin()
+        } else {
+            1.0
+        }
+    }
+
+    /// The liquid-glass rim: the notch's coverage drawn into a command list
+    /// and run through the custom shader, then blended over the notch. A
+    /// sheen sweeps across while the notch morphs or pulses.
+    fn draw_rim(
+        &self,
+        dc: &ID2D1DeviceContext,
+        geom: &windows::Win32::Graphics::Direct2D::ID2D1PathGeometry,
+        (offset_x, s): (f32, f32),
+        left: f32,
+        w: f32,
+    ) -> Result<()> {
+        let Some(effect) = crate::shader::create(dc) else {
+            return Ok(());
+        };
+        // Sheen progress: the morph, else a track-change pulse.
+        let sweep = if self.reduced_motion {
+            None
+        } else if let Some(start) = self.started.get() {
+            Some(start.elapsed().as_secs_f32() * 1000.0 / MORPH_MS)
+        } else {
+            self.pulse_started
+                .get()
+                .map(|t| t.elapsed().as_secs_f32() * 1000.0 / PULSE_MS)
+        };
+        let (sheen, phase) = match sweep {
+            Some(p) => (
+                1.0,
+                crate::shader::sheen_phase(
+                    p,
+                    left * s + offset_x,
+                    (left + w) * s + offset_x,
+                    60.0 * s,
+                ),
+            ),
+            None => (0.0, 0.0),
+        };
+        crate::shader::set_params(1.0, sheen, phase, 60.0 * s);
+        // SAFETY: paired SetTarget calls inside the caller's BeginDraw; the
+        // command list is closed before use.
+        unsafe {
+            let list = dc.CreateCommandList()?;
+            let previous = dc.GetTarget()?;
+            let mut transform = Matrix3x2::default();
+            dc.GetTransform(&mut transform);
+            dc.SetTarget(&list);
+            let white = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            dc.FillGeometry(geom, &white, None);
+            dc.SetTarget(&previous);
+            list.Close()?;
+            effect.SetInput(0, &list, true);
+            // The list was recorded with the current transform; draw it 1:1.
+            dc.SetTransform(&Matrix3x2::identity());
+            dc.DrawImage(
+                &effect.GetOutput()?,
+                None,
+                None,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            dc.SetTransform(&transform);
+        }
+        Ok(())
     }
 
     /// Show the window while something plays or a notification is up.
@@ -756,6 +854,9 @@ impl IslandData {
             let notch_geom = notch_geometry(&dc.GetFactory()?, left, top, w, h, radius)?;
             if w > 0.0 {
                 dc.FillGeometry(&notch_geom, &dc.CreateSolidColorBrush(&black, None)?, None);
+                if self.glass.get() {
+                    self.draw_rim(&dc, &notch_geom, (offset.x as f32, s), left, w)?;
+                }
             }
             let brush = |a: f32| -> Result<ID2D1SolidColorBrush> {
                 dc.CreateSolidColorBrush(&D2D1_COLOR_F { a, ..white }, None)
@@ -907,7 +1008,9 @@ impl IslandData {
                     dc.PushLayer(&params, None);
                     // Scale the image to cover the card, centred.
                     let px = bmp.GetPixelSize();
-                    let k = (w / px.width.max(1) as f32).max(h / px.height.max(1) as f32) * 1.2;
+                    let k = (w / px.width.max(1) as f32).max(h / px.height.max(1) as f32)
+                        * 1.2
+                        * self.breath();
                     let (iw, ih) = (px.width as f32 * k, px.height as f32 * k);
                     let base = Matrix3x2::translation(offset.x as f32 / s, offset.y as f32 / s);
                     let place = Matrix3x2 {
@@ -1386,6 +1489,8 @@ impl Island {
             live: RefCell::new(None),
             privacy: Cell::new((false, false)),
             focus: Cell::new(false),
+            glass: Cell::new(true),
+            born: Instant::now(),
             notif_icon: RefCell::new(None),
             n_t: Cell::new(0.0),
             n_from: Cell::new(0.0),
@@ -1433,6 +1538,16 @@ impl Island {
         // SAFETY: `data` is valid while the island lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
             d.set_live(text);
+        }
+    }
+
+    /// Liquid-glass rim light on the notch (config `island.glass`).
+    pub fn set_glass(&self, on: bool) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            if d.glass.replace(on) != on {
+                d.apply();
+            }
         }
     }
 
