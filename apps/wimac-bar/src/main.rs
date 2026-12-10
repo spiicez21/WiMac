@@ -67,8 +67,6 @@ mod running;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
-mod shader;
-#[cfg(windows)]
 mod status;
 #[cfg(windows)]
 mod theme;
@@ -458,7 +456,6 @@ mod app {
         focus: bool,
     ) {
         if let Some(i) = island {
-            i.set_glass(config.island.glass);
             i.set_focus(focus);
             let on = config.island.privacy;
             i.set_privacy(
