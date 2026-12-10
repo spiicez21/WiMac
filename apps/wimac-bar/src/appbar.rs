@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_TOP, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowPos,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowPos,
 };
 
 use wimac_platform::Rect;
@@ -81,9 +81,11 @@ pub fn place(hwnd: HWND, r: Rect) -> Rect {
     // SAFETY: correctly sized APPBARDATA; repositioning our own window.
     unsafe {
         SHAppBarMessage(ABM_SETPOS, &mut abd);
+        // App bars stay above ordinary windows (like the taskbar), so "show
+        // desktop" (Win+D) can't cover the bar.
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            Some(HWND_TOPMOST),
             r.left,
             r.top,
             r.right - r.left,
