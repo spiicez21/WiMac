@@ -231,14 +231,17 @@ impl ID2D1DrawTransform_Impl for Rim_Impl {
     }
 }
 
-unsafe extern "system" fn factory(out: *mut Option<IUnknown>) -> windows_core::HRESULT {
+unsafe extern "system" fn factory(
+    out: windows_core::OutRef<'_, IUnknown>,
+) -> windows_core::HRESULT {
     let rim: IUnknown = Rim {
         draw_info: RefCell::new(None),
     }
     .into();
-    // SAFETY: Direct2D passes a valid out-pointer.
-    unsafe { *out = Some(rim) };
-    windows_core::HRESULT(0)
+    match out.write(Some(rim)) {
+        Ok(()) => windows_core::HRESULT(0),
+        Err(e) => e.code(),
+    }
 }
 
 const XML: &str = "<?xml version='1.0'?>\
@@ -262,9 +265,7 @@ pub fn create(dc: &ID2D1DeviceContext) -> Option<ID2D1Effect> {
                 &CLSID_RIM,
                 &windows_core::HSTRING::from(XML),
                 None,
-                Some(std::mem::transmute(
-                    factory as unsafe extern "system" fn(_) -> _,
-                )),
+                Some(factory),
             )
         };
         if let Err(e) = registered {

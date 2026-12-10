@@ -1544,10 +1544,10 @@ impl Island {
     /// Liquid-glass rim light on the notch (config `island.glass`).
     pub fn set_glass(&self, on: bool) {
         // SAFETY: `data` is valid while the island lives.
-        if let Some(d) = unsafe { self.data.as_ref() } {
-            if d.glass.replace(on) != on {
-                d.apply();
-            }
+        if let Some(d) = unsafe { self.data.as_ref() }
+            && d.glass.replace(on) != on
+        {
+            d.apply();
         }
     }
 
