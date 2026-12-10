@@ -379,10 +379,8 @@ fn serve(
             let mut s = shared.lock().map_err(|_| IpcError::Io("poisoned".into()))?;
             match &env.msg {
                 ToHost::ActivitySet { text } => s.activity = Some((cfg.id.clone(), text.clone())),
-                ToHost::ActivityClear => {
-                    if s.activity.as_ref().is_some_and(|(m, _)| *m == cfg.id) {
-                        s.activity = None;
-                    }
+                ToHost::ActivityClear if s.activity.as_ref().is_some_and(|(m, _)| *m == cfg.id) => {
+                    s.activity = None;
                 }
                 _ => {}
             }
