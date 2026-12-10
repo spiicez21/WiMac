@@ -1548,7 +1548,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let ay = (wr.top + (h * s) as i32) as u16 as isize;
                 // SAFETY: the island lives on the UI thread; post to it.
                 let _ = unsafe {
-                    PostThreadMessageW(
+                    windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                         windows::Win32::System::Threading::GetCurrentThreadId(),
                         WM_APP_ISLAND_MENU,
                         WPARAM(0),
