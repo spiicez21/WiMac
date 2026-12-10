@@ -2,7 +2,7 @@
 //! rim light on the notch.
 //!
 //! Input: a shape's coverage (anything drawn in white with alpha). Output: a
-//! soft highlight that follows the shape's edge, lit from above, plus an
+//! soft highlight on the edges facing down and sideways, plus an
 //! optional bright sheen band sweeping across. Drawn over the shape with
 //! normal blending.
 //!
@@ -51,9 +51,10 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION,
     float gx = alphaAt(uv + float2(px.x, 0)) - alphaAt(uv - float2(px.x, 0));
     float gy = alphaAt(uv + float2(0, px.y)) - alphaAt(uv - float2(0, px.y));
     float edge = saturate(length(float2(gx, gy)) * 1.2);
-    // Light from above-left: brightest where the edge faces up/left.
+    // Glass catches light on edges facing down and sideways; the top edge
+    // (where the notch meets the screen) and the flared ears stay dark.
     float2 n = normalize(-float2(gx, gy) + 1e-5);
-    float lit = 0.35 + 0.65 * saturate(dot(n, normalize(float2(-0.35, -1.0))));
+    float lit = saturate(n.y * 0.85 + abs(n.x) * 0.35);
     // A soft band sweeping horizontally, only inside the shape.
     float d = (scene.x - phase) / max(width, 1.0);
     float band = exp(-d * d) * a;
