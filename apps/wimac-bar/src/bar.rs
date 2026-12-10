@@ -61,6 +61,8 @@ enum Zone {
     Desktop(usize),
     /// The "+" after the pills: creates a desktop.
     NewDesktop,
+    /// A module's bar item (index into `module_host::items`).
+    Module(usize),
     Volume,
     Network,
     Battery,
@@ -376,6 +378,20 @@ impl Bar {
                 zones.push((*zone, to_px(x - 5.0), to_px(x + 21.0)));
                 x -= 10.0;
             }
+            // Module items, right to left, left of the status icons.
+            let module_items = crate::module_host::items();
+            for (i, item) in module_items.iter().enumerate().rev() {
+                let (layout, iw, ih) = gfx.layout(&item.text, &gfx.regular)?;
+                x -= iw;
+                dc.DrawTextLayout(
+                    at(x, ((h - ih) / 2.0).round()),
+                    &layout,
+                    &primary,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                zones.push((Zone::Module(i), to_px(x - 6.0), to_px(x + iw + 6.0)));
+                x -= 16.0;
+            }
             if let Some(data) = self.data.as_ref() {
                 *data.zones.borrow_mut() = zones;
             }
@@ -510,6 +526,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some((Zone::Network | Zone::Battery, l, r)) => open(PanelKind::Control, l, r),
                 Some((Zone::Clock, l, r)) if d.clock_today => open(PanelKind::Today, l, r),
                 Some((Zone::Clock, ..)) => open_uri(w!("ms-actioncenter:")),
+                Some((Zone::Module(i), ..)) => {
+                    // SAFETY: posting to our own UI thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            d.owner_thread,
+                            crate::module_host::WM_APP_MODULE_CLICK,
+                            WPARAM(i),
+                            LPARAM(0),
+                        )
+                    };
+                }
                 Some((zone @ (Zone::Desktop(_) | Zone::NewDesktop), ..)) => {
                     let to = match zone {
                         Zone::Desktop(i) => i,

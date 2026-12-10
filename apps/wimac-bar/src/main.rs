@@ -43,6 +43,8 @@ mod media;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod module_host;
+#[cfg(windows)]
 mod notice;
 #[cfg(windows)]
 mod notify;
@@ -370,10 +372,13 @@ mod app {
                 // Test hook for screenshots: a sample track when nothing reports one.
                 let demo =
                     std::env::var_os("WIMAC_ISLAND_DEMO").map(|_| crate::media::NowPlaying {
-                        title: "Midnight City".into(),
-                        artist: "M83".into(),
+                        title: "Afterglow".into(),
+                        artist: "Demo Session".into(),
                         playing: true,
-                        art: None,
+                        // Optional cover image for screenshots.
+                        art: std::env::var("WIMAC_ISLAND_DEMO_ART")
+                            .ok()
+                            .and_then(|p| std::fs::read(p).ok()),
                         source: String::new(),
                         ..Default::default()
                     });
@@ -540,6 +545,10 @@ mod app {
             .map_err(to_error)?;
         let mut config = read_config(args.data_dir.clone());
         crate::desktop_menu::sync(config.general.desktop_menu);
+        // Modules (ADR-016): only those listed with enabled = true.
+        let instance = paths.instance_name();
+        let mut modules =
+            crate::module_host::ModuleHost::start(&config.module, &instance, main_thread);
         // Opt-in: keep the Windows taskbar hidden while the bar runs (ADR-015).
         let taskbar_state = paths
             .config_file()
@@ -792,6 +801,18 @@ mod app {
                         );
                         continue;
                     }
+                    crate::module_host::WM_APP_MODULE => {
+                        crate::module_host::set_items(modules.items());
+                        for text in modules.take_notices() {
+                            crate::notice::report(text);
+                        }
+                        draw_all(&gfx, &bars, &sources)?;
+                        continue;
+                    }
+                    crate::module_host::WM_APP_MODULE_CLICK => {
+                        modules.click(msg.wParam.0);
+                        continue;
+                    }
                     crate::workspaces::WM_APP_DESKTOPS => {
                         crate::workspaces::refresh();
                         draw_all(&gfx, &bars, &sources)?;
@@ -834,8 +855,21 @@ mod app {
                     }
                     crate::settings::WM_APP_CONFIG => {
                         // Settings changed: reload and rebuild every surface.
+                        let old_modules = config.module.clone();
                         config = read_config(args.data_dir.clone());
                         crate::desktop_menu::sync(config.general.desktop_menu);
+                        if config.module != old_modules {
+                            // Stop the old set before starting the new one.
+                            drop(std::mem::replace(
+                                &mut modules,
+                                crate::module_host::ModuleHost::start(&[], &instance, main_thread),
+                            ));
+                            modules = crate::module_host::ModuleHost::start(
+                                &config.module,
+                                &instance,
+                                main_thread,
+                            );
+                        }
                         if config.general.hide_taskbar != taskbar.is_some() {
                             // Dropping the hider shows the taskbar again.
                             taskbar = config.general.hide_taskbar.then(|| {

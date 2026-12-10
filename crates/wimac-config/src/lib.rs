@@ -31,6 +31,23 @@ pub struct Config {
     pub dock: Dock,
     /// Media island.
     pub island: Island,
+    /// Modules (out-of-process plugins, ADR-016), as `[[module]]` tables.
+    /// None run unless listed here with `enabled = true`.
+    pub module: Vec<ModuleConfig>,
+}
+
+/// One module entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModuleConfig {
+    /// Short id: lowercase letters, digits, `-` and `_`.
+    pub id: String,
+    /// Full path to the module's executable.
+    pub path: String,
+    /// Start it with WiMac.
+    pub enabled: bool,
+    /// Capabilities the user allows, e.g. `["bar.item", "notice"]`.
+    pub capabilities: Vec<String>,
 }
 
 impl Default for Config {
@@ -42,6 +59,7 @@ impl Default for Config {
             log: Log::default(),
             dock: Dock::default(),
             island: Island::default(),
+            module: Vec::new(),
         }
     }
 }
@@ -423,6 +441,26 @@ mod tests {
         assert_eq!(parse_hex_color("system"), None);
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn modules_are_listed_as_tables() {
+        assert!(parse("version = 1\n").expect("parse").module.is_empty());
+        let c = parse(
+            r#"version = 1
+[[module]]
+id = "pomodoro"
+path = 'C:\m\p.exe'
+enabled = true
+capabilities = ["bar.item"]
+"#,
+        )
+        .expect("parse");
+        assert_eq!(c.module[0].path, r"C:\m\p.exe");
+        assert_eq!(c.module.len(), 1);
+        assert_eq!(c.module[0].id, "pomodoro");
+        assert!(c.module[0].enabled);
+        assert_eq!(c.module[0].capabilities, ["bar.item"]);
     }
 
     #[test]

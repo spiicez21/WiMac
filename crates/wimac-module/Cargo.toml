@@ -1,0 +1,14 @@
+[package]
+name = "wimac-module"
+description = "SDK for WiMac modules: connect to WiMac, show bar items, receive clicks (ADR-016)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wimac-ipc = { path = "../wimac-ipc" }
+
+[lints]
+workspace = true
