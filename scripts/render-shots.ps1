@@ -95,6 +95,8 @@ $scenes = @(
     @{ n = 'desktop';         a = @();                         e = @{ WIMAC_ISLAND_DEMO = '1' } },
     @{ n = 'notch-expanded';  a = @();                         e = @{ WIMAC_ISLAND_DEMO = '1'; WIMAC_ISLAND_EXPANDED = '1' } },
     @{ n = 'notch-notif';     a = @();                         e = @{ WIMAC_ISLAND_DEMO = '1'; WIMAC_ISLAND_NOTIF = '1' } },
+    @{ n = 'volume-hud';      a = @();                         e = @{ WIMAC_ISLAND_HUD = '1' } },
+    @{ n = 'privacy';         a = @();                         e = @{ WIMAC_ISLAND_DEMO = '1'; WIMAC_PRIVACY_DEMO = '1' } },
     @{ n = 'control-center';  a = @('--open-panel', 'control'); e = @{ WIMAC_ISLAND_DEMO = '1' } },
     @{ n = 'volume';          a = @('--open-panel', 'volume');  e = @{ WIMAC_ISLAND_DEMO = '1' } },
     @{ n = 'today';           a = @('--open-panel', 'today');   e = @{ WIMAC_ISLAND_DEMO = '1' } },

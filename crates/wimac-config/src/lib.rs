@@ -138,6 +138,10 @@ pub struct Island {
     pub enabled: bool,
     /// Show new notifications in the island.
     pub notifications: bool,
+    /// Volume, charging and low-battery cards in the island.
+    pub status: bool,
+    /// Microphone and camera in-use dots on the island.
+    pub privacy: bool,
 }
 
 impl Default for Island {
@@ -145,6 +149,8 @@ impl Default for Island {
         Self {
             enabled: true,
             notifications: true,
+            status: true,
+            privacy: true,
         }
     }
 }

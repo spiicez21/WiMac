@@ -65,12 +65,12 @@ impl Timer {
 #[cfg(windows)]
 fn main() {
     use std::sync::{Arc, Mutex};
-    use wimac_module::{CAP_BAR_ITEM, CAP_NOTICE, Event, Module};
+    use wimac_module::{CAP_BAR_ITEM, CAP_ISLAND, CAP_NOTICE, Event, Module};
 
     let Ok(m) = Module::connect(
         "Pomodoro",
         env!("CARGO_PKG_VERSION"),
-        &[CAP_BAR_ITEM, CAP_NOTICE],
+        &[CAP_BAR_ITEM, CAP_NOTICE, CAP_ISLAND],
     ) else {
         // Not started by WiMac, or WiMac went away: nothing to do.
         return;
@@ -80,7 +80,18 @@ fn main() {
     }
     let tip = "Pomodoro: click to start or pause";
     let timer = Arc::new(Mutex::new(Timer::new()));
-    let show = |t: &Timer| m.set_item("timer", &t.text(), Some(tip));
+    // The bar item always; the notch too while a session runs (if allowed).
+    let show = |t: &Timer| -> Result<(), wimac_module::IpcError> {
+        m.set_item("timer", &t.text(), Some(tip))?;
+        if m.can(CAP_ISLAND) {
+            if t.running {
+                m.set_activity(&t.text())?;
+            } else {
+                m.clear_activity()?;
+            }
+        }
+        Ok(())
+    };
     if show(&Timer::new()).is_err() {
         return;
     }
@@ -100,6 +111,16 @@ fn main() {
                 };
                 if m.set_item("timer", &snapshot.text(), Some(tip)).is_err() {
                     return;
+                }
+                if m.can(CAP_ISLAND) {
+                    let r = if snapshot.running {
+                        m.set_activity(&snapshot.text())
+                    } else {
+                        m.clear_activity()
+                    };
+                    if r.is_err() {
+                        return;
+                    }
                 }
                 if ended && m.can(CAP_NOTICE) {
                     let msg = if snapshot.focus {

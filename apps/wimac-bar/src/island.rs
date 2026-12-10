@@ -98,14 +98,86 @@ pub const NOTIF_MS: u32 = 5000;
 /// The notch on screen: `(left, width, height)` in DIPs.
 type Span = (f32, f32, f32);
 
-/// Pure: the one notch's size and bottom radius, blending the player state
-/// `(w, h, r)` (or nothing) into the notification card by `n` (0..=1).
-pub fn notch(player: Option<(f32, f32, f32)>, n: f32) -> (f32, f32, f32) {
+/// Pure: the one notch's size and bottom radius, blending the base state
+/// `(w, h, r)` (the player, a live activity, or nothing) into a card
+/// (`NOTIF_CARD` for notifications, `HUD_CARD` for quick status) by `n`.
+pub fn notch(base: Option<(f32, f32, f32)>, n: f32, card: (f32, f32, f32)) -> (f32, f32, f32) {
     let n = n.clamp(0.0, 1.0);
-    // With nothing playing the notch grows out of a small stub.
-    let (w, h, r) = player.unwrap_or((NOTIF.0 * 0.4, COLLAPSED.1, 10.0));
+    // With nothing showing, the notch grows out of a small stub.
+    let (w, h, r) = base.unwrap_or(STUB);
     let lerp = |a: f32, b: f32| a + (b - a) * n;
-    (lerp(w, NOTIF.0), lerp(h, NOTIF.1), lerp(r, NOTIF_R))
+    (lerp(w, card.0), lerp(h, card.1), lerp(r, card.2))
+}
+
+/// Notification card size and radius.
+pub const NOTIF_CARD: (f32, f32, f32) = (NOTIF.0, NOTIF.1, NOTIF_R);
+/// Quick-status (HUD) card: volume, charging, battery.
+pub const HUD_CARD: (f32, f32, f32) = (280.0, 40.0, 16.0);
+/// How long a HUD card stays.
+pub const HUD_MS: u32 = 1600;
+/// The notch with nothing but a privacy dot.
+const STUB: (f32, f32, f32) = (96.0, 26.0, 10.0);
+/// The notch showing a module's live activity.
+const LIVE: (f32, f32, f32) = (200.0, 26.0, 10.0);
+
+/// A quick status card (volume, charging, low battery).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hud {
+    /// Segoe Fluent Icons glyph.
+    pub glyph: char,
+    /// Short label, e.g. "Volume" or "Charging".
+    pub label: String,
+    /// Optional level 0..=1 drawn as a bar.
+    pub level: Option<f32>,
+    /// Accent for the glyph and bar (0xRRGGBB).
+    pub tint: u32,
+}
+
+/// Pure: the HUD for a volume change.
+pub fn volume_hud(level: f32, muted: bool) -> Hud {
+    let glyph = if muted || level <= 0.0 {
+        '\u{E74F}'
+    } else if level < 0.34 {
+        '\u{E993}'
+    } else if level < 0.67 {
+        '\u{E994}'
+    } else {
+        '\u{E995}'
+    };
+    Hud {
+        glyph,
+        label: if muted {
+            "Muted".into()
+        } else {
+            format!("{}%", (level * 100.0).round() as u32)
+        },
+        level: Some(if muted { 0.0 } else { level.clamp(0.0, 1.0) }),
+        tint: 0xFFFFFF,
+    }
+}
+
+/// Pure: the HUD for a battery change from `prev` to `now` (percent,
+/// charging), if it deserves one: plugging in, or dropping below 15% or 5%.
+pub fn battery_hud(prev: Option<(u8, bool)>, now: Option<(u8, bool)>) -> Option<Hud> {
+    let ((pp, pc), (np, nc)) = (prev?, now?);
+    if nc && !pc {
+        return Some(Hud {
+            glyph: '\u{E83E}',
+            label: format!("Charging · {np}%"),
+            level: Some(f32::from(np) / 100.0),
+            tint: 0x3FB950,
+        });
+    }
+    let crossed = |limit: u8| !nc && pp >= limit && np < limit;
+    if crossed(5) || crossed(15) {
+        return Some(Hud {
+            glyph: '\u{E850}',
+            label: format!("Low battery · {np}%"),
+            level: Some(f32::from(np) / 100.0),
+            tint: if np < 5 { 0xF0524F } else { 0xE3A008 },
+        });
+    }
+    None
 }
 
 /// Pure: left edge that centres a notch of width `w` in the window.
@@ -266,6 +338,12 @@ struct IslandData {
     tracking: Cell<bool>,
     /// Notification shown beside (or instead of) the player.
     notif: RefCell<Option<crate::notify::Notif>>,
+    /// Quick status card in the notification slot (volume, battery).
+    hud: RefCell<Option<Hud>>,
+    /// A module's live activity text, shown when nothing is playing.
+    live: RefCell<Option<String>>,
+    /// Microphone / camera in use (privacy dots).
+    privacy: Cell<(bool, bool)>,
     notif_icon: RefCell<Option<IWICBitmapSource>>,
     /// Notification show progress 0..=1 and its animation.
     n_t: Cell<f32>,
@@ -348,6 +426,7 @@ impl IslandData {
             self.n_t.set(to);
             if to == 0.0 {
                 *self.notif.borrow_mut() = None;
+                *self.hud.borrow_mut() = None;
             }
             self.refresh_visibility();
             self.apply();
@@ -391,6 +470,7 @@ impl IslandData {
                 self.n_started.set(None);
                 if to == 0.0 {
                     *self.notif.borrow_mut() = None;
+                    *self.hud.borrow_mut() = None;
                     self.refresh_visibility();
                 }
             } else {
@@ -406,7 +486,13 @@ impl IslandData {
 
     /// Show the window while something plays or a notification is up.
     fn refresh_visibility(&self) {
-        let visible = self.now.borrow().is_some() || self.notif.borrow().is_some();
+        let (mic, cam) = self.privacy.get();
+        let visible = self.now.borrow().is_some()
+            || self.notif.borrow().is_some()
+            || self.hud.borrow().is_some()
+            || self.live.borrow().is_some()
+            || mic
+            || cam;
         // SAFETY: our own window.
         let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     }
@@ -414,7 +500,7 @@ impl IslandData {
     /// Notification progress: how far the notch has turned into the
     /// notification card.
     fn notif_visible(&self) -> f32 {
-        if self.notif.borrow().is_none() {
+        if self.notif.borrow().is_none() && self.hud.borrow().is_none() {
             return 0.0;
         }
         self.n_t.get()
@@ -423,11 +509,25 @@ impl IslandData {
     /// The one notch (DIPs) and its bottom radius, or `None` when hidden.
     fn notch_now(&self) -> Option<(f32, f32, f32, f32)> {
         let has_player = self.now.borrow().is_some();
+        let has_live = self.live.borrow().is_some();
+        let (mic, cam) = self.privacy.get();
         let nv = self.notif_visible();
-        if !has_player && nv <= 0.0 {
+        if !has_player && !has_live && !mic && !cam && nv <= 0.0 {
             return None;
         }
-        let (w, h, r) = notch(has_player.then(|| self.pill_now()), nv);
+        let base = if has_player {
+            self.pill_now()
+        } else if has_live {
+            LIVE
+        } else {
+            STUB
+        };
+        let card = if self.hud.borrow().is_some() {
+            HUD_CARD
+        } else {
+            NOTIF_CARD
+        };
+        let (w, h, r) = notch(Some(base), nv, card);
         Some((centred(w), w, h, r))
     }
 
@@ -468,6 +568,43 @@ impl IslandData {
                 windows::Win32::UI::Accessibility::UIA_LiveRegionChangedEventId,
             )
         };
+    }
+
+    /// Show a quick status card, unless a notification is showing.
+    fn show_hud(&self, hud: Hud) {
+        if self.notif.borrow().is_some() && self.n_show.get() {
+            return;
+        }
+        *self.name.lock().unwrap_or_else(|p| p.into_inner()) = hud.label.clone();
+        let was_up = self.hud.borrow().is_some() && self.n_show.get();
+        *self.hud.borrow_mut() = Some(hud);
+        *self.notif.borrow_mut() = None;
+        self.n_show.set(true);
+        // SAFETY: restart the dismiss timer on our own window.
+        unsafe { SetTimer(Some(self.hwnd), NOTIF_TIMER, HUD_MS, None) };
+        if was_up {
+            // Already open: just update the level.
+            self.apply();
+        } else {
+            self.notif_morph();
+        }
+    }
+
+    fn set_live(&self, text: Option<String>) {
+        if *self.live.borrow() == text {
+            return;
+        }
+        *self.live.borrow_mut() = text;
+        self.refresh_visibility();
+        self.apply();
+    }
+
+    fn set_privacy(&self, mic: bool, cam: bool) {
+        if self.privacy.replace((mic, cam)) == (mic, cam) {
+            return;
+        }
+        self.refresh_visibility();
+        self.apply();
     }
 
     fn dismiss_notification(&self) {
@@ -693,7 +830,11 @@ impl IslandData {
                 );
                 dc.PopAxisAlignedClip();
                 // Playing: three still level bars; paused: a pause glyph.
-                if now.playing {
+                // A privacy dot takes that spot while the mic or camera is on.
+                let (mic, cam) = self.privacy.get();
+                if mic || cam {
+                    // Drawn below with the other dots.
+                } else if now.playing {
                     let bars = [6.0f32, 11.0, 8.0];
                     for (i, bh) in bars.iter().enumerate() {
                         let x = left + w - 22.0 + i as f32 * 4.5;
@@ -887,6 +1028,113 @@ impl IslandData {
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                     dc.SetTransform(&old);
+                }
+            }
+            // A module's live activity, when nothing is playing.
+            let live = self.live.borrow().clone();
+            let la = (1.0 - self.notif_visible() * 2.0).clamp(0.0, 1.0);
+            if let (false, Some(text), true) = (has_player, live, la > 0.0) {
+                let (ll, lw, lh) = g.layout(&text, &g.regular)?;
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: left + 12.0,
+                        top,
+                        right: left + w - 12.0,
+                        bottom: top + h,
+                    },
+                    Default::default(),
+                );
+                dc.DrawTextLayout(
+                    Vector2 {
+                        X: left + (w - lw) / 2.0,
+                        Y: top + (h - lh) / 2.0,
+                    },
+                    &ll,
+                    &brush(la)?,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                dc.PopAxisAlignedClip();
+            }
+            // Privacy dots at the right end: orange microphone, green camera.
+            let (mic, cam) = self.privacy.get();
+            if (mic || cam) && la > 0.0 && t < 0.5 {
+                let mut x = left + w - 12.0;
+                for (on, rgb) in [(cam, (0.25, 0.73, 0.31)), (mic, (0.96, 0.62, 0.04))] {
+                    if on {
+                        dc.FillEllipse(
+                            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: x,
+                                    Y: top + h / 2.0,
+                                },
+                                radiusX: 3.5,
+                                radiusY: 3.5,
+                            },
+                            &dc.CreateSolidColorBrush(
+                                &D2D1_COLOR_F {
+                                    r: rgb.0,
+                                    g: rgb.1,
+                                    b: rgb.2,
+                                    a: la,
+                                },
+                                None,
+                            )?,
+                        );
+                        x -= 11.0;
+                    }
+                }
+            }
+            // Quick status card: glyph, label, level bar.
+            if let (Some((nl, nw, nh)), Some(hud)) = (notif_rect, self.hud.borrow().clone()) {
+                let ca = ((self.notif_visible() - 0.5) * 2.0).clamp(0.0, 1.0);
+                if ca > 0.0 {
+                    let tint = D2D1_COLOR_F {
+                        r: ((hud.tint >> 16) & 0xFF) as f32 / 255.0,
+                        g: ((hud.tint >> 8) & 0xFF) as f32 / 255.0,
+                        b: (hud.tint & 0xFF) as f32 / 255.0,
+                        a: ca,
+                    };
+                    let tb = dc.CreateSolidColorBrush(&tint, None)?;
+                    let cy = top + nh / 2.0;
+                    let (gl, gw, gh) = g.layout(&hud.glyph.to_string(), &g.icons)?;
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: nl + 18.0,
+                            Y: cy - gh / 2.0,
+                        },
+                        &gl,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    let (tl, tw, th) = g.layout(&hud.label, &g.label)?;
+                    dc.DrawTextLayout(
+                        Vector2 {
+                            X: nl + nw - 18.0 - tw,
+                            Y: cy - th / 2.0,
+                        },
+                        &tl,
+                        &brush(ca)?,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    if let Some(level) = hud.level {
+                        let (x0, x1) = (nl + 18.0 + gw + 12.0, nl + nw - 18.0 - tw - 14.0);
+                        if x1 > x0 {
+                            dc.FillRoundedRectangle(
+                                &rr(x0, cy - 2.0, x1, cy + 2.0, 2.0),
+                                &brush(0.22 * ca)?,
+                            );
+                            dc.FillRoundedRectangle(
+                                &rr(
+                                    x0,
+                                    cy - 2.0,
+                                    x0 + (x1 - x0) * level.clamp(0.0, 1.0),
+                                    cy + 2.0,
+                                    2.0,
+                                ),
+                                &tb,
+                            );
+                        }
+                    }
                 }
             }
             // Notification inside the same notch: app icon, "App · Title", body.
@@ -1106,6 +1354,9 @@ impl Island {
             hover: Cell::new(false),
             tracking: Cell::new(false),
             notif: RefCell::new(None),
+            hud: RefCell::new(None),
+            live: RefCell::new(None),
+            privacy: Cell::new((false, false)),
             notif_icon: RefCell::new(None),
             n_t: Cell::new(0.0),
             n_from: Cell::new(0.0),
@@ -1137,6 +1388,30 @@ impl Island {
         // SAFETY: `data` is valid while the island lives.
         if let Some(d) = unsafe { self.data.as_ref() } {
             d.show_notification(n);
+        }
+    }
+
+    /// Show a quick status card (volume, charging, low battery).
+    pub fn show_hud(&self, hud: Hud) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.show_hud(hud);
+        }
+    }
+
+    /// A module's live activity text (shown when nothing is playing).
+    pub fn set_live(&self, text: Option<String>) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.set_live(text);
+        }
+    }
+
+    /// Microphone / camera in use: orange and green dots on the notch.
+    pub fn set_privacy(&self, mic: bool, cam: bool) {
+        // SAFETY: `data` is valid while the island lives.
+        if let Some(d) = unsafe { self.data.as_ref() } {
+            d.set_privacy(mic, cam);
         }
     }
 
@@ -1333,20 +1608,52 @@ mod tests {
     fn one_notch_morphs_into_the_notification() {
         let player = pill(0.0);
         assert_eq!(
-            notch(Some(player), 0.0),
+            notch(Some(player), 0.0, NOTIF_CARD),
             player,
             "no notification: the player"
         );
-        assert_eq!(notch(Some(player), 1.0), (NOTIF.0, NOTIF.1, NOTIF_R));
-        let (w, h, _) = notch(Some(player), 0.5);
+        assert_eq!(
+            notch(Some(player), 1.0, NOTIF_CARD),
+            (NOTIF.0, NOTIF.1, NOTIF_R)
+        );
+        let (w, h, _) = notch(Some(player), 0.5, NOTIF_CARD);
         assert!(w > player.0 && w < NOTIF.0 && h > player.1 && h < NOTIF.1);
         // Nothing playing: grows out of a stub, ends as the same card.
-        assert_eq!(notch(None, 1.0), (NOTIF.0, NOTIF.1, NOTIF_R));
+        assert_eq!(notch(None, 1.0, NOTIF_CARD), (NOTIF.0, NOTIF.1, NOTIF_R));
+        assert_eq!(notch(None, 1.0, HUD_CARD), HUD_CARD, "status card");
         // Centred, and the ears fit inside the window.
-        for (w, _, _) in [notch(Some(pill(1.0)), 0.0), notch(None, 1.0)] {
+        for (w, _, _) in [
+            notch(Some(pill(1.0)), 0.0, NOTIF_CARD),
+            notch(None, 1.0, NOTIF_CARD),
+        ] {
             let l = centred(w);
             assert!(l - EAR >= 0.0 && l + w + EAR <= WINDOW_W);
         }
+    }
+
+    #[test]
+    fn volume_hud_shows_level_and_mute() {
+        let h = volume_hud(0.42, false);
+        assert_eq!(h.label, "42%");
+        assert_eq!(h.level, Some(0.42));
+        let m = volume_hud(0.42, true);
+        assert_eq!((m.label.as_str(), m.level), ("Muted", Some(0.0)));
+        assert_ne!(volume_hud(0.9, false).glyph, volume_hud(0.1, false).glyph);
+    }
+
+    #[test]
+    fn battery_hud_only_on_meaningful_changes() {
+        // Plugging in.
+        let h = battery_hud(Some((40, false)), Some((40, true))).expect("charging");
+        assert!(h.label.starts_with("Charging"));
+        // Crossing 15% and 5% while discharging.
+        assert!(battery_hud(Some((15, false)), Some((14, false))).is_some());
+        assert!(battery_hud(Some((5, false)), Some((4, false))).is_some());
+        // No card for ordinary drift, while charging, or without a battery.
+        assert!(battery_hud(Some((50, false)), Some((49, false))).is_none());
+        assert!(battery_hud(Some((15, true)), Some((14, true))).is_none());
+        assert!(battery_hud(None, Some((40, true))).is_none());
+        assert!(battery_hud(Some((40, true)), None).is_none());
     }
 
     #[test]

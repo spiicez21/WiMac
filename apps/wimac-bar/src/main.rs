@@ -55,6 +55,8 @@ mod panel;
 #[cfg(windows)]
 mod policy;
 #[cfg(windows)]
+mod privacy;
+#[cfg(windows)]
 mod radios;
 #[cfg(windows)]
 mod running;
@@ -440,6 +442,24 @@ mod app {
         }
     }
 
+    /// Push privacy dots and the live activity to a (possibly rebuilt) island.
+    fn island_extras(
+        island: &Option<crate::island::Island>,
+        config: &Config,
+        in_use: &crate::privacy::InUse,
+        demo: bool,
+        live: Option<String>,
+    ) {
+        if let Some(i) = island {
+            let on = config.island.privacy;
+            i.set_privacy(
+                demo || (on && !in_use.mic.is_empty()),
+                demo || (on && !in_use.cam.is_empty()),
+            );
+            i.set_live(live);
+        }
+    }
+
     fn draw_all(gfx: &Gfx, bars: &[Bar], sources: &StatusSources) -> Result<()> {
         let status = sources.read();
         let (date, time) = clock::now_text();
@@ -622,6 +642,19 @@ mod app {
         let mut bars = build(&gfx, &config, &sources, backdrop.as_deref())?;
         phase("bars");
         let mut island = build_island(&gfx, &icons, &media, &config);
+        // Island extras: mic/camera dots (event-driven) and volume/battery
+        // cards, which appear only on real changes after start-up.
+        let _privacy_watch = crate::privacy::Watcher::start(ui_thread);
+        let mut in_use = crate::privacy::read();
+        let mut last_status = sources.read();
+        let demo_privacy = std::env::var_os("WIMAC_PRIVACY_DEMO").is_some();
+        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+        if std::env::var_os("WIMAC_ISLAND_HUD").is_some()
+            && let Some(i) = &island
+        {
+            // Test hook for screenshots and smoke tests.
+            i.show_hud(crate::island::volume_hud(0.62, false));
+        }
         // The dock is built right after the bar's first frame (WM_APP_BUILD_DOCK)
         // so loading its icons does not delay the bar.
         let mut dock: Option<crate::dock::Dock> = None;
@@ -754,6 +787,24 @@ mod app {
                     WM_TIMER if exit_timer != 0 && msg.wParam.0 == exit_timer => break,
                     WM_APP_REDRAW | WM_APP_STATUS => {
                         draw_all(&gfx, &bars, &sources)?;
+                        // Volume or battery changed: a quick card in the island.
+                        let now = sources.read();
+                        if config.island.status
+                            && let Some(i) = &island
+                        {
+                            if now.volume != last_status.volume
+                                && let Some((level, muted)) = now.volume
+                                && last_status.volume.is_some()
+                            {
+                                i.show_hud(crate::island::volume_hud(level, muted));
+                            }
+                            if let Some(h) =
+                                crate::island::battery_hud(last_status.battery, now.battery)
+                            {
+                                i.show_hud(h);
+                            }
+                        }
+                        last_status = now;
                         // Network changes may change the network name; the radio
                         // worker only posts back if something actually changed.
                         radios.refresh();
@@ -801,7 +852,13 @@ mod app {
                         );
                         continue;
                     }
+                    crate::privacy::WM_APP_PRIVACY => {
+                        in_use = crate::privacy::read();
+                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
+                        continue;
+                    }
                     crate::module_host::WM_APP_MODULE => {
+                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
                         crate::module_host::set_items(modules.items());
                         for text in modules.take_notices() {
                             crate::notice::report(text);
@@ -899,6 +956,7 @@ mod app {
                         dock = build_dock(&gfx, &icons, backdrop.as_deref(), &config);
                         dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         island = build_island(&gfx, &icons, &media, &config);
+                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
                         continue;
                     }
                     WM_HOTKEY if msg.wParam.0 as i32 == HOTKEY_LAUNCHER => {
@@ -1248,6 +1306,7 @@ mod app {
                         dock_key = dock.as_ref().map(|d| d.key()).unwrap_or_default();
                         drop(island.take());
                         island = build_island(&gfx, &icons, &media, &config);
+                        island_extras(&island, &config, &in_use, demo_privacy, modules.activity());
                         continue;
                     }
                     _ => {}

@@ -11,7 +11,7 @@ Modules are off until you list them in `%LOCALAPPDATA%\WiMac\config.toml`. WiMac
 id = "pomodoro"
 path = 'C:\Users\<you>\AppData\Local\Programs\WiMac\wimac-pomodoro.exe'
 enabled = true
-capabilities = ["bar.item", "notice"]
+capabilities = ["bar.item", "notice", "island"]
 ```
 
 `capabilities` is what **you** allow. A module only gets the capabilities it asks for *and* you list:
@@ -20,6 +20,7 @@ capabilities = ["bar.item", "notice"]
 |---|---|
 | `bar.item` | Show up to 3 short text items in the bar (24 characters each) and receive clicks on them |
 | `notice` | Show short notices |
+| `island` | Show a live activity in the notch (up to 32 characters) while nothing is playing |
 
 Changes apply when WiMac Settings saves the config or when WiMac restarts. In safe mode no modules run.
 
@@ -59,6 +60,7 @@ From the module:
 - `{"type":"item.set","key":"timer","text":"25:00","tooltip":"…"}`. Keys are 1–32 characters of `a-z 0-9 - _`.
 - `{"type":"item.remove","key":"timer"}`
 - `{"type":"notice","text":"…"}`
+- `{"type":"activity.set","text":"Focus 18:42"}` and `{"type":"activity.clear"}` (needs `island`)
 
 From WiMac:
 - `{"type":"welcome","contract":1,"granted":["bar.item"]}`

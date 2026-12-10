@@ -29,6 +29,8 @@ pub const PIPE_ARG: &str = "--wimac-pipe";
 pub const CAP_BAR_ITEM: &str = "bar.item";
 /// Capability: show a notice.
 pub const CAP_NOTICE: &str = "notice";
+/// Capability: show a live activity in the island (the notch).
+pub const CAP_ISLAND: &str = "island";
 
 /// Messages a module sends to WiMac.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +70,15 @@ pub enum ToHost {
         /// Text of the notice.
         text: String,
     },
+    /// Show a live activity in the island while nothing is playing.
+    #[serde(rename = "activity.set")]
+    ActivitySet {
+        /// Short text, e.g. "Focus 18:42".
+        text: String,
+    },
+    /// Remove this module's live activity.
+    #[serde(rename = "activity.clear")]
+    ActivityClear,
 }
 
 /// Messages WiMac sends to a module.
@@ -214,6 +225,17 @@ pub fn validate(msg: &ToHost, granted: &[String], items: usize) -> Result<(), Ip
                 return Err(IpcError::Invalid(format!("bad key {key:?}")));
             }
         }
+        ToHost::ActivitySet { text } => {
+            if !has(CAP_ISLAND) {
+                return Err(IpcError::Invalid("island not granted".into()));
+            }
+            if chars(text) == 0 || chars(text) > 32 || !no_control(text) {
+                return Err(IpcError::Invalid(
+                    "activity must be 1-32 printable characters".into(),
+                ));
+            }
+        }
+        ToHost::ActivityClear => {}
         ToHost::Notice { text } => {
             if !has(CAP_NOTICE) {
                 return Err(IpcError::Invalid("notice not granted".into()));
@@ -362,6 +384,17 @@ mod tests {
             validate(&item("timer", "ok"), &[], 0).is_err(),
             "not granted"
         );
+        let act = ToHost::ActivitySet {
+            text: "Focus 18:42".into(),
+        };
+        assert!(validate(&act, &granted, 0).is_err(), "island not granted");
+        assert!(validate(&act, &[CAP_ISLAND.into()], 0).is_ok());
+        let long = ToHost::ActivitySet {
+            text: "x".repeat(33),
+        };
+        assert!(validate(&long, &[CAP_ISLAND.into()], 0).is_err());
+        let env: Envelope<ToHost> = decode(br#"{"type":"activity.clear"}"#).expect("clear");
+        assert_eq!(env.msg, ToHost::ActivityClear);
         let notice = ToHost::Notice {
             text: "Done".into(),
         };
