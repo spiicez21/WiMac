@@ -58,7 +58,7 @@ const CLASS_NAME: PCWSTR = w!("WiMacSettings");
 const WIDTH: f32 = 600.0;
 const HEADER_H: f32 = 52.0;
 const SECTION_H: f32 = 30.0;
-const ROW_H: f32 = 44.0;
+const ROW_H: f32 = 42.0;
 const PAD: f32 = 20.0;
 const GLYPH_CLOSE: char = '\u{E8BB}';
 
@@ -105,6 +105,8 @@ pub enum Key {
     OpenConfig,
     /// Write a diagnostics folder to the Desktop.
     ExportDiagnostics,
+    /// Quit WiMac cleanly (core and bar).
+    Quit,
 }
 
 /// A row's control and current value.
@@ -273,6 +275,11 @@ pub fn sections(c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                     "Diagnostics for a bug report",
                     Control::Button("Export"),
                 ),
+                row(
+                    Key::Quit,
+                    "Quit WiMac (the Windows desktop stays as it is)",
+                    Control::Button("Quit"),
+                ),
             ],
         ),
     ]
@@ -309,7 +316,7 @@ pub fn apply(c: &mut Config, key: Key, index: usize) -> bool {
         Key::Island => c.island.enabled = !c.island.enabled,
         Key::Notifications => c.island.notifications = !c.island.notifications,
         Key::DesktopMenu => c.general.desktop_menu = !c.general.desktop_menu,
-        Key::OpenConfig | Key::ExportDiagnostics | Key::OpenToday => return false,
+        Key::OpenConfig | Key::ExportDiagnostics | Key::OpenToday | Key::Quit => return false,
     }
     true
 }
@@ -370,6 +377,28 @@ impl Data {
     /// Change a setting, save config.toml (only that change, on top of the
     /// file as it is now), and ask the main loop to reload.
     fn change(&self, key: Key, index: usize) {
+        if key == Key::Quit {
+            // Ask the core to shut down cleanly: it stops the bar, restores
+            // the taskbar if WiMac hid it, and exits.
+            let core = std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name("wimac.exe"))
+                .filter(|p| p.is_file());
+            let data = self.config_file.parent().map(std::path::Path::to_path_buf);
+            let started = core.and_then(|core| {
+                let mut cmd = std::process::Command::new(core);
+                if let Some(d) = data {
+                    cmd.arg("--data-dir").arg(d);
+                }
+                cmd.arg("--quit").spawn().ok()
+            });
+            if started.is_none() {
+                crate::notice::report(
+                    "Couldn't reach WiMac's core to quit; use Task Manager.".to_string(),
+                );
+            }
+            return;
+        }
         if key == Key::OpenToday {
             // Same path as Win+Alt+T.
             // SAFETY: plain message to our own UI thread.
@@ -965,7 +994,9 @@ mod tests {
         assert!(apply(&mut c, Key::Notifications, 0));
         assert!(!c.island.notifications);
         assert!(
-            !apply(&mut c, Key::ExportDiagnostics, 0) && !apply(&mut c, Key::OpenConfig, 0),
+            !apply(&mut c, Key::ExportDiagnostics, 0)
+                && !apply(&mut c, Key::OpenConfig, 0)
+                && !apply(&mut c, Key::Quit, 0),
             "actions are not settings"
         );
         // Out-of-range indexes clamp instead of panicking.

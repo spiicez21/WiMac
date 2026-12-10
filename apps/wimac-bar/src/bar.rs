@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IDC_ARROW, LoadCursorW, PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SetWindowLongPtrW, ShowWindow, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_GETOBJECT, WM_LBUTTONUP, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -137,7 +137,7 @@ impl Bar {
         let hwnd = unsafe {
             CreateWindowExW(
                 // NOACTIVATE: clicks open Windows flyouts without stealing focus.
-                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
                 CLASS_NAME,
                 w!("WiMac bar"),
                 WS_POPUP,
@@ -570,6 +570,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // A full-screen app opened or closed (ABN_FULLSCREENAPP = 2): tell the
         // UI thread so the dock can get out of the way.
         (WM_APP_APPBAR, Some(d)) if wparam.0 == 2 => {
+            // Step out of the way of full-screen apps (games, video), and
+            // back on top when they close.
+            let after = if lparam.0 != 0 {
+                windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
+            };
+            // SAFETY: z-order change of our own window only.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    hwnd,
+                    Some(after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                )
+            };
             // SAFETY: posting a plain message to our own UI thread.
             let _ = unsafe {
                 PostThreadMessageW(
